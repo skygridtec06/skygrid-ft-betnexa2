@@ -128,6 +128,13 @@ router.post('/send', checkAdmin, async (req, res) => {
     return res.json({ success: true, ...result });
   } catch (error) {
     console.error('❌ [B2C] Send error:', error.message);
+    const missingSecurityCredential = /^Missing Daraja B2C configuration:.*securityCredential/.test(error.message || '');
+    if (missingSecurityCredential) {
+      return res.status(503).json({
+        success: false,
+        error: 'B2C payout unavailable: DARAJA_SECURITY_CREDENTIAL is missing from the backend production environment. Safaricom did not receive this request.',
+      });
+    }
     return res.status(500).json({ success: false, error: error.message || 'Failed to send payment' });
   }
 });

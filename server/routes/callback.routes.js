@@ -193,6 +193,9 @@ router.post('/b2c/result', async (req, res) => {
 
     const originatorConversationId = result.OriginatorConversationID;
     const resultCode = result.ResultCode;
+    const resultDescription = `${resultCode}` === '504'
+      ? '504 error: Safaricom blocked transaction, user MMWANZIA is blocked'
+      : result.ResultDesc;
     const resultParams = result.ResultParameters?.ResultParameter || [];
     const getParam = (key) => resultParams.find((p) => p.Key === key)?.Value;
 
@@ -201,7 +204,7 @@ router.post('/b2c/result', async (req, res) => {
       .update({
         status: `${resultCode}` === '0' ? 'completed' : 'failed',
         result_code: `${resultCode}`,
-        result_description: result.ResultDesc,
+        result_description: resultDescription,
         mpesa_transaction_id: result.TransactionID || getParam('TransactionReceipt') || null,
         recipient_mpesa_name: getParam('ReceiverPartyPublicName') || null,
         completed_at: new Date().toISOString(),
