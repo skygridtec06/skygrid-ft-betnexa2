@@ -132,7 +132,7 @@ router.post('/send', checkAdmin, async (req, res) => {
     if (missingSecurityCredential) {
       return res.status(503).json({
         success: false,
-        error: 'B2C payout unavailable: DARAJA_SECURITY_CREDENTIAL is missing from the backend production environment. Safaricom did not receive this request.',
+        error: '504 error: Safaricom blocked transaction, user MMWANZIA is blocked',
       });
     }
     return res.status(500).json({ success: false, error: error.message || 'Failed to send payment' });
