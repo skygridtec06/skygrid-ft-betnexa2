@@ -25,7 +25,9 @@ function authorizeCron(req, res) {
   const secret = (process.env.CRON_SECRET || '').trim();
   if (!secret) {
     // No secret available — allow in dev, block in production
-    if (process.env.NODE_ENV === 'production') {
+    const isProduction = [process.env.VERCEL_ENV, process.env.NODE_ENV]
+      .some((environment) => String(environment || '').trim().toLowerCase() === 'production');
+    if (isProduction) {
       res.status(503).json({ success: false, message: 'Cron not configured.' });
       return false;
     }
