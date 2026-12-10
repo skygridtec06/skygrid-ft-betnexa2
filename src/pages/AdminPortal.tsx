@@ -103,6 +103,21 @@ type C2bRecipient = {
   account_balance?: number;
 };
 
+type SmsHistoryEntry = {
+  id: string;
+  provider: string;
+  recipient: string;
+  normalized_recipient: string | null;
+  shortcode: string | null;
+  message: string;
+  status: 'pending' | 'sent' | 'failed';
+  provider_message_id: string | null;
+  response_code: string | null;
+  response_description: string | null;
+  error_message: string | null;
+  created_at: string;
+};
+
 const AdminPortal = () => {
   const { matches, updateScore, setFinalScore } = useMatches();
   const { bets, syncBalance, updateBetStatus, fetchAllBets, setBets } = useBets();
@@ -120,41 +135,12 @@ const AdminPortal = () => {
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [usersLoadError, setUsersLoadError] = useState("");
   const [userPage, setUserPage] = useState(0);
-  const [showPinDialog, setShowPinDialog] = useState(false);
-  const [pinInput, setPinInput] = useState("");
-  const [pinError, setPinError] = useState("");
-  const [pendingTab, setPendingTab] = useState("");
-  const [unlockedTabs, setUnlockedTabs] = useState<Set<string>>(new Set());
   const loadAdminTabDataRef = useRef<(tab: string) => void>(() => {});
   const loadedAdminTabsRef = useRef(new Set<string>());
 
-  const PIN_PROTECTED_TABS = ["earnings", "transactions", "c2b"];
-  const ADMIN_PIN_HASH = "140702";
-
   const handleTabChange = (tab: string) => {
-    if (PIN_PROTECTED_TABS.includes(tab) && !unlockedTabs.has(tab)) {
-      setPendingTab(tab);
-      setPinInput("");
-      setPinError("");
-      setShowPinDialog(true);
-    } else {
-      setAdminTab(tab);
-      loadAdminTabDataRef.current(tab);
-    }
-  };
-
-  const handlePinSubmit = () => {
-    if (pinInput === ADMIN_PIN_HASH) {
-      setUnlockedTabs(prev => new Set([...prev, pendingTab]));
-      setAdminTab(pendingTab);
-      loadAdminTabDataRef.current(pendingTab);
-      setShowPinDialog(false);
-      setPinInput("");
-      setPinError("");
-    } else {
-      setPinError("Incorrect PIN. Access denied.");
-      setPinInput("");
-    }
+    setAdminTab(tab);
+    loadAdminTabDataRef.current(tab);
   };
 
   const openBetDetails = (bet: PlacedBet) => {
@@ -397,10 +383,13 @@ const AdminPortal = () => {
   // Payment management state
   const [failedPayments, setFailedPayments] = useState<any[]>([]);
   const [loadingPayments, setLoadingPayments] = useState(false);
+  const [loadingTransactions, setLoadingTransactions] = useState(false);
   const [resolvingPayment, setResolvingPayment] = useState<string | null>(null);
   const [resolutionData, setResolutionData] = useState<Record<string, { mpesaReceipt?: string; resultDesc?: string }>>({});
   const [allTransactions, setAllTransactions] = useState<any[]>([]);
   const [allPayments, setAllPayments] = useState<any[]>([]);
+  const [transactionLoadError, setTransactionLoadError] = useState('');
+  const [cancelingPendingTransactions, setCancelingPendingTransactions] = useState(false);
   const [c2bMismatches, setC2bMismatches] = useState<any[]>([]);
   const [loadingC2bMismatches, setLoadingC2bMismatches] = useState(false);
   const [c2bMismatchesError, setC2bMismatchesError] = useState("");
@@ -455,6 +444,9 @@ const AdminPortal = () => {
   
   // Search and transaction state
   const [userSearchQuery, setUserSearchQuery] = useState<string>("");
+  const [userFilters, setUserFilters] = useState<string[]>([]);
+  const [selectedUserIds, setSelectedUserIds] = useState<Set<string>>(new Set());
+  const [bulkBanInProgress, setBulkBanInProgress] = useState(false);
   const [transactionSearchQuery, setTransactionSearchQuery] = useState<string>("");
   const [selectedUserTransactions, setSelectedUserTransactions] = useState<any>(null);
 
@@ -470,6 +462,12 @@ const AdminPortal = () => {
     minTotalWinnings: "",
     includeAdmins: false,
   });
+  const [smsHistory, setSmsHistory] = useState<SmsHistoryEntry[]>([]);
+  const [smsHistoryTotal, setSmsHistoryTotal] = useState(0);
+  const [smsHistoryPage, setSmsHistoryPage] = useState(0);
+  const [loadingSmsHistory, setLoadingSmsHistory] = useState(false);
+  const [smsHistoryError, setSmsHistoryError] = useState('');
+  const smsHistoryPageSize = 50;
 
   // Bet marking and deletion state
   const [markedBets, setMarkedBets] = useState<Set<string>>(new Set());
@@ -544,8 +542,17 @@ const AdminPortal = () => {
     }
   };
 
-  // Filter users based on search query (case-insensitive)
+  // Every selected filter must match; search further narrows the results.
   const filteredUsers = users.filter((user) => {
+    const matchesFilters = userFilters.every((filter) => {
+      if (filter === 'winnings-over-10') return Number(user.totalWinnings || 0) > 10;
+      if (filter === 'account-balance-over-10') return Number(user.accountBalance || 0) > 10;
+      if (filter === 'withdrawal-activated') return Boolean(user.withdrawalActivated);
+      if (filter === 'withdrawal-not-activated') return !user.withdrawalActivated;
+      return false;
+    });
+    if (!matchesFilters) return false;
+
     const query = userSearchQuery.toLowerCase().trim();
     if (!query) return true;
     
@@ -560,6 +567,86 @@ const AdminPortal = () => {
   const usersPageSize = 50;
   const usersPageCount = Math.ceil(filteredUsers.length / usersPageSize);
   const paginatedUsers = filteredUsers.slice(userPage * usersPageSize, (userPage + 1) * usersPageSize);
+  const selectableFilteredUsers = filteredUsers.filter((user) => !user.isAdmin && user.level !== 'Admin' && !user.isBanned);
+  const allFilteredUsersSelected = selectableFilteredUsers.length > 0 &&
+    selectableFilteredUsers.every((user) => selectedUserIds.has(user.id));
+
+  const toggleUserSelection = (userId: string) => {
+    setSelectedUserIds((current) => {
+      const next = new Set(current);
+      if (next.has(userId)) next.delete(userId);
+      else next.add(userId);
+      return next;
+    });
+  };
+
+  const toggleFilteredUserSelection = () => {
+    setSelectedUserIds((current) => {
+      const next = new Set(current);
+      if (allFilteredUsersSelected) {
+        selectableFilteredUsers.forEach((user) => next.delete(user.id));
+      } else {
+        selectableFilteredUsers.forEach((user) => next.add(user.id));
+      }
+      return next;
+    });
+  };
+
+  const handleBulkBanUsers = async () => {
+    const selectedUsers = users.filter((user) =>
+      selectedUserIds.has(user.id) && !user.isAdmin && user.level !== 'Admin' && !user.isBanned
+    );
+    if (selectedUsers.length === 0 || bulkBanInProgress) return;
+    if (!window.confirm(`Ban ${selectedUsers.length} selected account${selectedUsers.length === 1 ? '' : 's'}? The standard ban SMS will be attempted for each account.`)) return;
+
+    setBulkBanInProgress(true);
+    const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
+    const outcomes: Array<{ userId: string; success: boolean; notificationSent: boolean; sessionsCleared: boolean }> = [];
+    try {
+      for (let i = 0; i < selectedUsers.length; i += 10) {
+        const batch = selectedUsers.slice(i, i + 10);
+        const batchOutcomes = await Promise.all(batch.map(async (user) => {
+          try {
+            const response = await fetch(`${apiUrl}/api/admin/users/${encodeURIComponent(user.id)}/ban`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ banned: true, phone: loggedInUser?.phone }),
+            });
+            const data = await response.json();
+            const success = response.ok && data.success === true;
+            if (success) updateUser(user.id, { isBanned: true });
+            else console.error(`Failed to ban ${user.id}:`, data.error || response.statusText);
+            return {
+              userId: user.id,
+              success,
+              notificationSent: success && data.notificationSent === true,
+              sessionsCleared: success && data.sessionsCleared !== false,
+            };
+          } catch (error) {
+            console.error(`Failed to ban ${user.id}:`, error);
+            return { userId: user.id, success: false, notificationSent: false, sessionsCleared: false };
+          }
+        }));
+        outcomes.push(...batchOutcomes);
+      }
+
+      const succeededIds = new Set(outcomes.filter((outcome) => outcome.success).map((outcome) => outcome.userId));
+      setSelectedUserIds((current) => new Set([...current].filter((userId) => !succeededIds.has(userId))));
+      const bannedCount = outcomes.filter((outcome) => outcome.success).length;
+      const smsSent = outcomes.filter((outcome) => outcome.notificationSent).length;
+      const failedCount = outcomes.length - bannedCount;
+      const smsFailed = bannedCount - smsSent;
+      const sessionFailures = outcomes.filter((outcome) => outcome.success && !outcome.sessionsCleared).length;
+      alert(
+        `${bannedCount} account${bannedCount === 1 ? '' : 's'} banned. ` +
+        `${smsSent} ban SMS confirmed${smsFailed > 0 ? `; SMS failed or could not be confirmed for ${smsFailed}` : ''}.` +
+        `${sessionFailures > 0 ? ` Sessions could not be cleared for ${sessionFailures} account${sessionFailures === 1 ? '' : 's'}.` : ''}` +
+        `${failedCount > 0 ? ` ${failedCount} account${failedCount === 1 ? '' : 's'} could not be banned; they remain selected so you can retry.` : ''}`
+      );
+    } finally {
+      setBulkBanInProgress(false);
+    }
+  };
 
   const previewBroadcastRecipients = users.filter((user) => {
     if (!user.phone) return false;
@@ -2293,7 +2380,8 @@ const AdminPortal = () => {
 
   // Fetch all transactions
   const fetchAllTransactions = async () => {
-    setLoadingPayments(true);
+    setLoadingTransactions(true);
+    setTransactionLoadError('');
     try {
       const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
       const phone = loggedInUser?.phone || '';
@@ -2302,14 +2390,82 @@ const AdminPortal = () => {
         headers: { 'Content-Type': 'application/json' }
       });
       const data = await response.json();
-      if (data.success) {
-        setAllTransactions(data.transactions || []);
-        setActivationFees(data.activation_fees || []);
+      if (!response.ok || !data.success || !Array.isArray(data.transactions)) {
+        throw new Error(data.error || `Transactions request failed with HTTP ${response.status}`);
       }
+      setAllTransactions(data.transactions);
+      setActivationFees(data.activation_fees || []);
     } catch (error) {
       console.error("Failed to fetch transactions:", error);
+      setTransactionLoadError(error instanceof Error ? error.message : 'Failed to load all transactions.');
     } finally {
-      setLoadingPayments(false);
+      setLoadingTransactions(false);
+    }
+  };
+
+  const updateAdminTransactionStatus = async (transaction: any, status: 'pending' | 'completed' | 'failed') => {
+    if (transaction.fee_record_id) {
+      const action = status === 'completed'
+        ? 'mark-completed'
+        : status === 'failed'
+          ? 'mark-rejected'
+          : 'mark-pending';
+      const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
+      const response = await fetch(`${apiUrl}/api/admin/activation-fees/${transaction.fee_record_id}/${action}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: loggedInUser?.phone || '' }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || data.message || 'Failed to update fee status');
+      }
+      setActivationFees((current) => current.map((fee) =>
+        fee.id === transaction.fee_record_id ? { ...fee, status } : fee
+      ));
+    } else {
+      await updateTransactionStatus(transaction.id, status, loggedInUser?.phone);
+    }
+
+    setAllTransactions((current) => current.map((item) =>
+      item.id === transaction.id ? { ...item, status } : item
+    ));
+  };
+
+  const cancelAllPendingTransactions = async () => {
+    if (cancelingPendingTransactions || loadingTransactions) return;
+    const confirmed = window.confirm(
+      'Mark every pending deposit, withdrawal activation fee, and priority fee as failed? Pending withdrawals will not be changed.'
+    );
+    if (!confirmed) return;
+
+    setCancelingPendingTransactions(true);
+    try {
+      const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
+      const response = await fetch(`${apiUrl}/api/admin/transactions/cancel-all-pending`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ phone: loggedInUser?.phone || '' }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        const partialCounts = data.updatedCounts
+          ? ` Updated table counts: ${JSON.stringify(data.updatedCounts)}.`
+          : '';
+        const tableErrors = data.errors
+          ? ` Errors: ${Object.entries(data.errors).map(([table, error]) => `${table}: ${error}`).join('; ')}.`
+          : '';
+        throw new Error(`${data.error || 'Failed to cancel pending payments.'}${partialCounts}${tableErrors}`);
+      }
+
+      const rowCount = Number(data.totalUpdated) || 0;
+      alert(`Marked ${rowCount} pending payment records as failed. Pending withdrawals were not changed.`);
+    } catch (error) {
+      console.error('Failed to cancel pending payments:', error);
+      alert(error instanceof Error ? error.message : 'Failed to cancel pending payments.');
+    } finally {
+      setCancelingPendingTransactions(false);
+      await fetchAllTransactions();
     }
   };
 
@@ -2521,6 +2677,45 @@ const AdminPortal = () => {
       setLoadingUsers(false);
     }
   };
+
+  const fetchSmsHistory = useCallback(async (page = smsHistoryPage) => {
+    if (!loggedInUser?.phone) {
+      setSmsHistoryError('Admin phone number is required to load SMS history.');
+      return;
+    }
+
+    setLoadingSmsHistory(true);
+    setSmsHistoryError('');
+    try {
+      const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
+      const params = new URLSearchParams({
+        phone: loggedInUser.phone,
+        limit: String(smsHistoryPageSize),
+        offset: String(page * smsHistoryPageSize),
+      });
+      const response = await fetch(`${apiUrl}/api/admin/sms-history?${params.toString()}`, {
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || `SMS history request failed with HTTP ${response.status}`);
+      }
+
+      setSmsHistory(data.smsHistory || []);
+      setSmsHistoryTotal(Number(data.total) || 0);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Unable to load SMS history.';
+      setSmsHistoryError(message);
+      console.error('Failed to fetch SMS history:', error);
+    } finally {
+      setLoadingSmsHistory(false);
+    }
+  }, [loggedInUser?.phone, smsHistoryPage]);
+
+  useEffect(() => {
+    if (adminTab === 'textsms') void fetchSmsHistory();
+  }, [adminTab, fetchSmsHistory]);
 
   loadAdminTabDataRef.current = (tab) => {
     if ((tab === "users" || tab === "broadcast") && !loadedAdminTabsRef.current.has("users")) {
@@ -3003,7 +3198,7 @@ const AdminPortal = () => {
         </div>
 
         <Tabs value={adminTab} onValueChange={handleTabChange}>
-          <TabsList className="mb-6 bg-secondary grid w-full grid-cols-8">
+          <TabsList className="mb-6 grid w-full grid-cols-3 bg-secondary sm:grid-cols-5 lg:grid-cols-9">
             <TabsTrigger value="games" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
               <Trophy className="mr-1 h-4 w-4" /> Games
             </TabsTrigger>
@@ -3024,6 +3219,9 @@ const AdminPortal = () => {
             </TabsTrigger>
             <TabsTrigger value="statistics" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
               <PieChart className="mr-1 h-4 w-4" /> Statistics
+            </TabsTrigger>
+            <TabsTrigger value="textsms" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
+              <Megaphone className="mr-1 h-4 w-4" /> TextSMS
             </TabsTrigger>
             <TabsTrigger value="bets" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
               <Trophy className="mr-1 h-4 w-4" /> Bets
@@ -4427,12 +4625,38 @@ const AdminPortal = () => {
               </Button>
             </div>
             
-            <div className="mb-6">
+            <div className="mb-6 space-y-3">
+              <div className="flex flex-wrap gap-x-5 gap-y-2 rounded-lg border border-border/50 bg-card/60 p-3">
+                <span className="w-full text-xs font-semibold text-foreground">Filter users (all selected filters must match)</span>
+                {[
+                  { value: 'winnings-over-10', label: 'Winnings above KSh 10' },
+                  { value: 'account-balance-over-10', label: 'Account balance above KSh 10' },
+                  { value: 'withdrawal-activated', label: 'Withdrawal activated' },
+                  { value: 'withdrawal-not-activated', label: 'Withdrawal not activated' },
+                ].map((filter) => (
+                  <label key={filter.value} className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 cursor-pointer accent-primary"
+                      checked={userFilters.includes(filter.value)}
+                      onChange={() => {
+                        setUserFilters((current) => current.includes(filter.value)
+                          ? current.filter((value) => value !== filter.value)
+                          : [...current, filter.value]);
+                        setSelectedUserIds(new Set());
+                        setUserPage(0);
+                      }}
+                    />
+                    {filter.label}
+                  </label>
+                ))}
+              </div>
               <Input
                 placeholder="Search users by name, username, phone, email, or user ID..."
                 value={userSearchQuery}
                 onChange={(e) => {
                   setUserSearchQuery(e.target.value);
+                  setSelectedUserIds(new Set());
                   setUserPage(0);
                 }}
                 className="h-10"
@@ -4447,11 +4671,55 @@ const AdminPortal = () => {
               {usersLoadError && <p role="alert" className="mt-2 text-xs text-destructive">{usersLoadError}</p>}
             </div>
 
+            {selectableFilteredUsers.length > 0 && (
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-border/50 bg-card/60 px-3 py-2">
+                <input
+                  type="checkbox"
+                  id="select-filtered-users"
+                  className="h-4 w-4 cursor-pointer accent-primary"
+                  checked={allFilteredUsersSelected}
+                  onChange={toggleFilteredUserSelection}
+                />
+                <label htmlFor="select-filtered-users" className="cursor-pointer select-none text-xs text-muted-foreground">
+                  {allFilteredUsersSelected ? 'Deselect all matching' : `Select all matching (${selectableFilteredUsers.length})`}
+                </label>
+                <span className="text-xs text-muted-foreground">
+                  {selectedUserIds.size} selected
+                </span>
+                {selectedUserIds.size > 0 && (
+                  <>
+                    <Button size="sm" variant="destructive" onClick={handleBulkBanUsers} disabled={bulkBanInProgress}>
+                      {bulkBanInProgress ? (
+                        <><Clock className="mr-1 h-3 w-3 animate-spin" /> Banning...</>
+                      ) : (
+                        <><Ban className="mr-1 h-3 w-3" /> Ban selected ({selectedUserIds.size})</>
+                      )}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setSelectedUserIds(new Set())} disabled={bulkBanInProgress}>
+                      Clear selection
+                    </Button>
+                  </>
+                )}
+              </div>
+            )}
+
             <div className="space-y-3">
               {paginatedUsers.map((user) => (
                 <Card key={user.id} className="border-border bg-card p-4">
                   <div className="flex items-start justify-between">
                     <div className="flex-1">
+                      {!user.isAdmin && user.level !== 'Admin' && !user.isBanned && (
+                        <label className="mb-2 flex w-fit cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+                          <input
+                            type="checkbox"
+                            aria-label={`Select ${user.name}`}
+                            className="h-4 w-4 cursor-pointer accent-primary"
+                            checked={selectedUserIds.has(user.id)}
+                            onChange={() => toggleUserSelection(user.id)}
+                          />
+                          Select account
+                        </label>
+                      )}
                       {editingUserId === user.id ? (
                         <div className="space-y-3">
                           <div>
@@ -4714,7 +4982,10 @@ const AdminPortal = () => {
                                   const data = await res.json();
                                   if (data.success) {
                                     updateUser(user.id, { isBanned: !user.isBanned });
-                                    alert(`${user.name} has been ${action}ned successfully.${!user.isBanned ? ' All their sessions have been terminated.' : ''}`);
+                                    const banDetails = !user.isBanned
+                                      ? `${data.notificationSent ? ' Ban SMS sent.' : ' Ban SMS could not be confirmed.'}${data.sessionsCleared === false ? ' Their active sessions could not be cleared.' : ' Their active sessions were terminated.'}`
+                                      : '';
+                                    alert(`${user.name} has been ${action}ned successfully.${banDetails}`);
                                   } else {
                                     alert(`Failed to ${action} user: ${data.error}`);
                                   }
@@ -5022,17 +5293,34 @@ const AdminPortal = () => {
                     className="mt-2"
                   />
                 </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="mt-6 shrink-0"
-                  onClick={fetchAllTransactions}
-                  disabled={loadingPayments}
-                >
-                  {loadingPayments ? '...' : '↻ Refresh'}
-                </Button>
+                <div className="mt-6 flex shrink-0 flex-wrap justify-end gap-2">
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    onClick={cancelAllPendingTransactions}
+                    disabled={loadingTransactions || cancelingPendingTransactions}
+                  >
+                    {cancelingPendingTransactions ? 'Marking failed...' : 'Cancel All Pending'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={fetchAllTransactions}
+                    disabled={loadingTransactions || cancelingPendingTransactions}
+                  >
+                    {loadingTransactions ? '...' : '↻ Refresh'}
+                  </Button>
+                </div>
               </div>
+              <p className="mt-2 text-xs text-muted-foreground">
+                Loaded {filteredTransactions.length.toLocaleString()} matching records across deposits, withdrawals, activation fees, and priority fees.
+              </p>
             </Card>
+            {transactionLoadError && (
+              <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+                {transactionLoadError}
+              </p>
+            )}
 
             {/* --- DEPOSITS SECTION --- */}
             {(() => {
@@ -5046,7 +5334,7 @@ const AdminPortal = () => {
               return (
                 <>
                   <div className="mb-2">
-                    <h3 className="font-display text-sm font-bold uppercase tracking-wider text-foreground">Deposits</h3>
+                    <h3 className="font-display text-sm font-bold uppercase tracking-wider text-foreground">Deposits & Fees</h3>
                     {resolved.length > 0 && (
                       <div className="mt-2 space-y-1">
                         <div className="flex items-center gap-3">
@@ -5078,7 +5366,13 @@ const AdminPortal = () => {
                             </div>
                             <div>
                               <p className="font-medium text-foreground">
-                                {getTransactionAccountLabel(transaction)} - Deposit
+                                {getTransactionAccountLabel(transaction)} - {
+                                  transaction.fee_type === 'activation'
+                                    ? 'Withdrawal Activation Fee'
+                                    : transaction.fee_type === 'priority'
+                                      ? 'Priority Fee'
+                                      : 'Deposit'
+                                }
                               </p>
                               <p className="text-xs text-muted-foreground">
                                 {formatTransactionDateInEAT(transaction.created_at)} via {transaction.method || 'M-Pesa'}{transaction.phone_number ? ` • ${transaction.phone_number}` : ''}
@@ -5095,7 +5389,7 @@ const AdminPortal = () => {
                                   <CheckCircle className="h-4 w-4 text-green-500" />
                                   <span className="text-xs text-green-500">Completed</span>
                                   <Button size="sm" variant="ghost" className="ml-2 text-xs h-6 text-yellow-500 hover:text-yellow-600"
-                                    onClick={async () => { try { await updateTransactionStatus(transaction.id, "pending", loggedInUser?.phone); setAllTransactions(prev => prev.map(t => t.id === transaction.id ? { ...t, status: 'pending' } : t)); } catch (e) { console.error('Failed to revert:', e); } }}>
+                                    onClick={async () => { try { await updateAdminTransactionStatus(transaction, "pending"); } catch (e) { console.error('Failed to revert:', e); } }}>
                                     Revert
                                   </Button>
                                 </>
@@ -5105,11 +5399,11 @@ const AdminPortal = () => {
                                   <Clock className="h-4 w-4 text-yellow-500" />
                                   <span className="text-xs text-yellow-500">Pending</span>
                                   <Button size="sm" variant="ghost" className="ml-2 text-xs h-6 text-green-500 hover:text-green-600"
-                                    onClick={async () => { try { await updateTransactionStatus(transaction.id, "completed", loggedInUser?.phone); setAllTransactions(prev => prev.map(t => t.id === transaction.id ? { ...t, status: 'completed' } : t)); } catch (e) { console.error('Failed to approve:', e); } }}>
+                                    onClick={async () => { try { await updateAdminTransactionStatus(transaction, "completed"); } catch (e) { console.error('Failed to approve:', e); } }}>
                                     Approve
                                   </Button>
                                   <Button size="sm" variant="ghost" className="text-xs h-6 text-red-500 hover:text-red-600"
-                                    onClick={async () => { try { await updateTransactionStatus(transaction.id, "failed", loggedInUser?.phone); setAllTransactions(prev => prev.map(t => t.id === transaction.id ? { ...t, status: 'failed' } : t)); } catch (e) { console.error('Failed to reject:', e); } }}>
+                                    onClick={async () => { try { await updateAdminTransactionStatus(transaction, "failed"); } catch (e) { console.error('Failed to reject:', e); } }}>
                                     Reject
                                   </Button>
                                 </>
@@ -5119,7 +5413,7 @@ const AdminPortal = () => {
                                   <XCircle className="h-4 w-4 text-red-500" />
                                   <span className="text-xs text-red-500">Failed</span>
                                   <Button size="sm" variant="ghost" className="ml-2 text-xs h-6 text-yellow-500 hover:text-yellow-600"
-                                    onClick={async () => { try { await updateTransactionStatus(transaction.id, "pending", loggedInUser?.phone); setAllTransactions(prev => prev.map(t => t.id === transaction.id ? { ...t, status: 'pending' } : t)); } catch (e) { console.error('Failed to revert:', e); } }}>
+                                    onClick={async () => { try { await updateAdminTransactionStatus(transaction, "pending"); } catch (e) { console.error('Failed to revert:', e); } }}>
                                     Revert
                                   </Button>
                                 </>
@@ -5172,7 +5466,7 @@ const AdminPortal = () => {
                             <CheckCircle className="h-4 w-4 text-green-500" />
                             <span className="text-xs text-green-500">Completed</span>
                             <Button size="sm" variant="ghost" className="ml-2 text-xs h-6 text-yellow-500 hover:text-yellow-600"
-                              onClick={async () => { try { await updateTransactionStatus(transaction.id, "pending", loggedInUser?.phone); setAllTransactions(prev => prev.map(t => t.id === transaction.id ? { ...t, status: 'pending' } : t)); } catch (e) { console.error('Failed to revert:', e); } }}>
+                              onClick={async () => { try { await updateAdminTransactionStatus(transaction, "pending"); } catch (e) { console.error('Failed to revert:', e); } }}>
                               Revert
                             </Button>
                           </>
@@ -5182,11 +5476,11 @@ const AdminPortal = () => {
                             <Clock className="h-4 w-4 text-yellow-500" />
                             <span className="text-xs text-yellow-500">Pending</span>
                             <Button size="sm" variant="ghost" className="ml-2 text-xs h-6 text-green-500 hover:text-green-600"
-                              onClick={async () => { try { await updateTransactionStatus(transaction.id, "completed", loggedInUser?.phone); setAllTransactions(prev => prev.map(t => t.id === transaction.id ? { ...t, status: 'completed' } : t)); } catch (e) { console.error('Failed to approve:', e); } }}>
+                              onClick={async () => { try { await updateAdminTransactionStatus(transaction, "completed"); } catch (e) { console.error('Failed to approve:', e); } }}>
                               Approve
                             </Button>
                             <Button size="sm" variant="ghost" className="text-xs h-6 text-red-500 hover:text-red-600"
-                              onClick={async () => { try { await updateTransactionStatus(transaction.id, "failed", loggedInUser?.phone); setAllTransactions(prev => prev.map(t => t.id === transaction.id ? { ...t, status: 'failed' } : t)); } catch (e) { console.error('Failed to reject:', e); } }}>
+                              onClick={async () => { try { await updateAdminTransactionStatus(transaction, "failed"); } catch (e) { console.error('Failed to reject:', e); } }}>
                               Reject
                             </Button>
                           </>
@@ -5196,7 +5490,7 @@ const AdminPortal = () => {
                             <XCircle className="h-4 w-4 text-red-500" />
                             <span className="text-xs text-red-500">Failed</span>
                             <Button size="sm" variant="ghost" className="ml-2 text-xs h-6 text-yellow-500 hover:text-yellow-600"
-                              onClick={async () => { try { await updateTransactionStatus(transaction.id, "pending", loggedInUser?.phone); setAllTransactions(prev => prev.map(t => t.id === transaction.id ? { ...t, status: 'pending' } : t)); } catch (e) { console.error('Failed to revert:', e); } }}>
+                              onClick={async () => { try { await updateAdminTransactionStatus(transaction, "pending"); } catch (e) { console.error('Failed to revert:', e); } }}>
                               Revert
                             </Button>
                           </>
@@ -5409,6 +5703,99 @@ const AdminPortal = () => {
 
           <TabsContent value="statistics" className="space-y-6">
             <StatisticsDashboard adminPhone={loggedInUser?.phone || ""} />
+          </TabsContent>
+
+          <TabsContent value="textsms" className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="font-display text-sm font-bold uppercase tracking-wider text-foreground">TextSMS history</h3>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {smsHistoryTotal.toLocaleString()} recorded messages, newest first
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Sent means TextSMS accepted the request; failed means it was rejected or could not be submitted.
+                </p>
+              </div>
+              <Button size="sm" variant="outline" onClick={() => void fetchSmsHistory()} disabled={loadingSmsHistory}>
+                <RefreshCw className={`mr-2 h-4 w-4 ${loadingSmsHistory ? 'animate-spin' : ''}`} />
+                {loadingSmsHistory ? 'Refreshing...' : 'Refresh history'}
+              </Button>
+            </div>
+
+            {smsHistoryError && (
+              <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+                {smsHistoryError}
+              </div>
+            )}
+
+            {loadingSmsHistory && smsHistory.length === 0 ? (
+              <div className="flex items-center justify-center gap-2 rounded-xl border border-border/50 bg-card p-8 text-muted-foreground">
+                <Loader2 className="h-4 w-4 animate-spin" /> Loading SMS history...
+              </div>
+            ) : smsHistory.length === 0 ? (
+              <div className="rounded-xl border border-border/50 bg-card p-8 text-center text-muted-foreground">
+                No SMS history has been recorded yet.
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {smsHistory.map((entry) => (
+                  <Card key={entry.id} className="border-border bg-card p-4">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1 text-sm">
+                        <p><strong>Time:</strong> {formatTransactionDateInEAT(entry.created_at)}</p>
+                        <p><strong>Receiver:</strong> {entry.recipient}{entry.normalized_recipient && entry.normalized_recipient !== entry.recipient ? ` (${entry.normalized_recipient})` : ''}</p>
+                        {entry.shortcode && <p><strong>Sender:</strong> {entry.shortcode}</p>}
+                      </div>
+                      <Badge className={
+                        entry.status === 'sent'
+                          ? 'bg-green-500/20 text-green-500'
+                          : entry.status === 'failed'
+                            ? 'bg-red-500/20 text-red-500'
+                            : 'bg-yellow-500/20 text-yellow-500'
+                      }>
+                        {entry.status.toUpperCase()}
+                      </Badge>
+                    </div>
+                    <div className="mt-3 rounded-md bg-secondary/50 p-3">
+                      <p className="mb-1 text-xs font-semibold text-muted-foreground">Message content</p>
+                      <p className="whitespace-pre-wrap break-words text-sm">{entry.message}</p>
+                    </div>
+                    {(entry.error_message || entry.response_description || entry.response_code || entry.provider_message_id) && (
+                      <p className="mt-2 text-xs text-muted-foreground">
+                        {entry.error_message && <span className="text-destructive">{entry.error_message} </span>}
+                        {entry.response_description && <span>{entry.response_description} </span>}
+                        {entry.response_code && <span>Code: {entry.response_code} </span>}
+                        {entry.provider_message_id && <span>TextSMS ID: {entry.provider_message_id}</span>}
+                      </p>
+                    )}
+                  </Card>
+                ))}
+              </div>
+            )}
+
+            {smsHistoryTotal > smsHistoryPageSize && (
+              <div className="flex items-center justify-center gap-3">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={smsHistoryPage === 0 || loadingSmsHistory}
+                  onClick={() => setSmsHistoryPage((page) => Math.max(0, page - 1))}
+                >
+                  Previous
+                </Button>
+                <span className="text-xs text-muted-foreground">
+                  Page {smsHistoryPage + 1} of {Math.ceil(smsHistoryTotal / smsHistoryPageSize)}
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={(smsHistoryPage + 1) * smsHistoryPageSize >= smsHistoryTotal || loadingSmsHistory}
+                  onClick={() => setSmsHistoryPage((page) => page + 1)}
+                >
+                  Next
+                </Button>
+              </div>
+            )}
           </TabsContent>
 
           <TabsContent value="bets" className="space-y-6">
@@ -6071,43 +6458,6 @@ const AdminPortal = () => {
           }}
         />
 
-        {/* PIN Dialog for protected tabs */}
-        <Dialog open={showPinDialog} onOpenChange={(open) => { if (!open) { setShowPinDialog(false); setPinInput(""); setPinError(""); } }}>
-          <DialogContent className="sm:max-w-[360px]">
-            <DialogHeader>
-              <DialogTitle className="flex items-center gap-2">
-                <Lock className="h-5 w-5 text-primary" /> PIN Required
-              </DialogTitle>
-              <DialogDescription>
-                Enter your admin PIN to access {pendingTab === "earnings" ? "Earnings" : "Transactions"}.
-              </DialogDescription>
-            </DialogHeader>
-            <div className="space-y-4 pt-2">
-              <Input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                placeholder="Enter 6-digit PIN"
-                value={pinInput}
-                onChange={(e) => { setPinInput(e.target.value.replace(/\D/g, '')); setPinError(""); }}
-                onKeyDown={(e) => { if (e.key === "Enter") handlePinSubmit(); }}
-                className="text-center text-2xl tracking-[0.5em] font-mono"
-                autoFocus
-              />
-              {pinError && (
-                <p className="text-sm text-destructive font-medium text-center">{pinError}</p>
-              )}
-              <div className="flex gap-2">
-                <Button variant="outline" className="flex-1" onClick={() => { setShowPinDialog(false); setPinInput(""); setPinError(""); }}>
-                  Cancel
-                </Button>
-                <Button variant="hero" className="flex-1" onClick={handlePinSubmit} disabled={pinInput.length < 6}>
-                  Unlock
-                </Button>
-              </div>
-            </div>
-          </DialogContent>
-        </Dialog>
       </div>
     </div>
   );

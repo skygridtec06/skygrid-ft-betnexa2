@@ -28,10 +28,29 @@ const getMarketFromType = (type: string): string => {
   return '1X2';
 };
 
-// Helper function to sort games by upcoming kickoff time (closest first)
+const eastAfricaHourFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Africa/Nairobi",
+  hour: "2-digit",
+  hourCycle: "h23",
+});
+
+const isEveningKickoff = (time: string) => {
+  const date = new Date(time);
+  if (Number.isNaN(date.getTime())) return false;
+  const hour = Number(eastAfricaHourFormatter.format(date));
+  return hour >= 19 || hour <= 1;
+};
+
+// Prioritize admin-added games, then evening kickoffs, then the nearest kickoff.
 const sortGamesByKickoffTime = (games: any[]) => {
   return [...games].sort((a, b) => {
     try {
+      const adminPriority = Number(Boolean(b.isAdminAdded)) - Number(Boolean(a.isAdminAdded));
+      if (adminPriority !== 0) return adminPriority;
+
+      const eveningPriority = Number(isEveningKickoff(b.time)) - Number(isEveningKickoff(a.time));
+      if (eveningPriority !== 0) return eveningPriority;
+
       const timeA = new Date(a.time).getTime();
       const timeB = new Date(b.time).getTime();
       return timeA - timeB; // Earlier times first (upcoming)

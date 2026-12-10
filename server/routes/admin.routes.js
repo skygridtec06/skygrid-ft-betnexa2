@@ -100,6 +100,38 @@ function isApiManagedGameId(gameId) {
   return /^(af|ab|bb|tn|ck|bx)-/i.test(String(gameId || ''));
 }
 
+async function fetchAllAdminTableRows(tableName) {
+  const PAGE_SIZE = 1000;
+  const rows = [];
+  let from = 0;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from(tableName)
+      .select('*')
+      .order('created_at', { ascending: false })
+      .order('id', { ascending: true })
+      .range(from, from + PAGE_SIZE - 1);
+
+    if (error) throw new Error(`Failed to fetch ${tableName}: ${error.message}`);
+    rows.push(...(data || []));
+    if (!data || data.length < PAGE_SIZE) return rows;
+    from += PAGE_SIZE;
+  }
+}
+
+function getPaymentIdentityKeys(payment) {
+  return ['checkout_request_id', 'external_reference', 'mpesa_receipt']
+    .map((field) => payment?.[field] ? `${field}:${String(payment[field]).trim().toLowerCase()}` : null)
+    .filter(Boolean);
+}
+
+function findMatchingPaymentIndex(payments, candidate) {
+  const keys = new Set(getPaymentIdentityKeys(candidate));
+  if (keys.size === 0) return -1;
+  return payments.findIndex((payment) => getPaymentIdentityKeys(payment).some((key) => keys.has(key)));
+}
+
 async function sendWonSmsWithFallback({ userId, directPhone, betRef, amountWon }) {
   try {
     let smsPhone = directPhone || null;
@@ -998,6 +1030,13 @@ router.get('/games', async (req, res) => {
     if (Number.isInteger(requestedPage) && requestedPage >= 0) {
       const pageSize = Math.min(Math.max(Number.parseInt(req.query.page_size, 10) || 250, 50), 500);
       const requestedStatus = typeof req.query.status === 'string' ? req.query.status.trim() : '';
+      const priorityRequest = req.query.priority === 'true';
+      if (priorityRequest && requestedStatus !== 'upcoming') {
+        return res.status(400).json({
+          success: false,
+          error: 'Prioritized games requests require status=upcoming'
+        });
+      }
       const from = requestedPage * pageSize;
       const to = from + pageSize - 1;
       // Fetch one extra row so we can determine whether another page exists
@@ -1005,10 +1044,17 @@ router.get('/games', async (req, res) => {
       let gamesQuery = supabase
         .from('games')
         .select('*')
-        .order('is_admin_added', { ascending: false })
-        .order('id', { ascending: true });
+        .order('is_admin_added', { ascending: false });
       if (requestedStatus) {
         gamesQuery = gamesQuery.eq('status', requestedStatus);
+      }
+      if (priorityRequest) {
+        gamesQuery = gamesQuery
+          .gte('time', new Date().toISOString())
+          .order('time', { ascending: true })
+          .order('id', { ascending: true });
+      } else {
+        gamesQuery = gamesQuery.order('id', { ascending: true });
       }
       const { data: pageRows, error: gamesError } = await gamesQuery.range(from, to + 1);
 
@@ -2773,20 +2819,30 @@ router.put('/users/:userId/ban', checkAdmin, async (req, res) => {
       return res.status(500).json({ success: false, error: error.message });
     }
 
-    // Delete all sessions for banned user to force logout
+    let sessionsCleared = true;
+    let notificationSent = false;
     if (banned) {
-      const { error: sessionError } = await supabase
-        .from('sessions')
-        .delete()
-        .eq('user_id', userId);
-      if (sessionError) console.error('⚠️ Failed to clear sessions:', sessionError.message);
-      else console.log(`✅ Cleared all sessions for banned user ${userId}`);
+      try {
+        const { error: sessionError } = await supabase
+          .from('sessions')
+          .delete()
+          .eq('user_id', userId);
+        if (sessionError) throw sessionError;
+        console.log(`✅ Cleared all sessions for user ${userId}`);
+      } catch (sessionError) {
+        sessionsCleared = false;
+        console.error('⚠️ Failed to clear sessions:', sessionError.message);
+      }
 
       // Send SMS notification to banned user
       if (userData.phone_number) {
         console.log(`📱 Sending ban SMS to ${userData.username} (${userData.phone_number})`);
-        const smsSent = await sendBanSms(userData.phone_number, userData.username);
-        if (smsSent) {
+        try {
+          notificationSent = await sendBanSms(userData.phone_number, userData.username);
+        } catch (smsError) {
+          console.error(`❌ Ban SMS failed for ${userData.username}:`, smsError.message);
+        }
+        if (notificationSent) {
           console.log(`✅ Ban SMS sent successfully to ${userData.username}`);
         } else {
           console.warn(`⚠️ Failed to send ban SMS to ${userData.username}`);
@@ -2797,7 +2853,12 @@ router.put('/users/:userId/ban', checkAdmin, async (req, res) => {
     }
 
     console.log(`✅ User ${data.username} ${banned ? 'banned' : 'unbanned'}`);
-    return res.json({ success: true, user: data });
+    return res.json({
+      success: true,
+      user: data,
+      notificationSent,
+      sessionsCleared,
+    });
   } catch (error) {
     console.error('❌ Ban error:', error.message);
     res.status(500).json({ success: false, error: error.message });
@@ -3168,6 +3229,37 @@ router.get('/users', checkAdmin, async (req, res) => {
   } catch (error) {
     console.error('❌ Get users error:', error.message || error);
     res.status(500).json({ error: 'Failed to get users' });
+  }
+});
+
+router.get('/sms-history', checkAdmin, async (req, res) => {
+  try {
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 100);
+    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+    const { data, error, count } = await supabase
+      .from('sms_history')
+      .select('id, provider, recipient, normalized_recipient, shortcode, message, status, provider_message_id, response_code, response_description, error_message, created_at', { count: 'exact' })
+      .order('created_at', { ascending: false })
+      .range(offset, offset + limit - 1);
+
+    if (error) {
+      console.error('❌ SMS history query failed:', error.message);
+      return res.status(500).json({
+        success: false,
+        error: 'Failed to load SMS history. Ensure the sms_history database migration has been applied.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      smsHistory: data || [],
+      total: count || 0,
+      limit,
+      offset,
+    });
+  } catch (error) {
+    console.error('❌ SMS history error:', error.message);
+    return res.status(500).json({ success: false, error: 'Failed to load SMS history' });
   }
 });
 
@@ -3594,44 +3686,72 @@ router.get('/transactions', checkAdmin, async (req, res) => {
       });
     }
 
-    // Fetch all transactions
-    const { data: transactions, error: txError } = await supabase
-      .from('transactions')
-      .select('*')
-      .order('created_at', { ascending: false });
+    const [transactions, deposits, activationFees] = await Promise.all([
+      fetchAllAdminTableRows('transactions'),
+      fetchAllAdminTableRows('deposits'),
+      fetchAllAdminTableRows('activation_fees'),
+    ]);
 
-    if (txError) {
-      console.warn('⚠️  No transactions table found or fetch error:', txError.message);
-    }
+    let allTransactions = transactions.map((transaction) => ({
+      ...transaction,
+      source: 'transactions',
+    }));
 
-    // Also fetch from deposits table and merge any that aren't already in transactions
-    let allTransactions = transactions || [];
-    try {
-      const { data: deposits, error: depError } = await supabase
-        .from('deposits')
-        .select('*')
-        .order('created_at', { ascending: false });
-
-      if (!depError && deposits && deposits.length > 0) {
-        // Build a set of external_references already in transactions
-        const existingRefs = new Set(allTransactions.map(tx => tx.external_reference).filter(Boolean));
-        // Add deposits that don't already exist in transactions list
-        const newDeposits = deposits.filter(d => !existingRefs.has(d.external_reference)).map(d => ({
-          ...d,
+    deposits.forEach((deposit) => {
+      const matchIndex = findMatchingPaymentIndex(allTransactions, deposit);
+      if (matchIndex === -1) {
+        allTransactions.push({
+          ...deposit,
           type: 'deposit',
-          transaction_id: d.external_reference,
-          source: 'deposits_table'
-        }));
-        allTransactions = [...allTransactions, ...newDeposits].sort((a, b) => 
-          new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-        );
-        console.log(`✅ Merged ${newDeposits.length} additional deposits from deposits table`);
+          transaction_id: deposit.external_reference || deposit.id,
+          source: 'deposits_table',
+        });
+      } else {
+        allTransactions[matchIndex] = {
+          ...deposit,
+          ...allTransactions[matchIndex],
+          phone_number: allTransactions[matchIndex].phone_number || deposit.phone_number,
+          method: allTransactions[matchIndex].method || deposit.method,
+        };
       }
-    } catch (depErr) {
-      console.warn('⚠️ Could not fetch from deposits table:', depErr.message);
-    }
+    });
 
-    console.log(`✅ Retrieved ${allTransactions.length} total transactions`);
+    activationFees.forEach((fee) => {
+      const matchIndex = findMatchingPaymentIndex(allTransactions, fee);
+      const feeType = fee.fee_type === 'priority' ? 'priority' : 'activation';
+      if (matchIndex === -1) {
+        allTransactions.push({
+          ...fee,
+          type: 'deposit',
+          fee_type: feeType,
+          fee_record_id: fee.id,
+          source: 'activation_fees',
+        });
+      } else {
+        const existing = allTransactions[matchIndex];
+        allTransactions[matchIndex] = {
+          ...existing,
+          ...fee,
+          id: existing.id,
+          type: 'deposit',
+          fee_type: feeType,
+          fee_record_id: fee.id,
+          source: 'activation_fees',
+          transaction_id: existing.transaction_id || fee.external_reference || fee.id,
+          phone_number: fee.phone_number || existing.phone_number,
+          method: fee.method || existing.method,
+          status: fee.status || existing.status,
+        };
+      }
+    });
+
+    allTransactions.sort((a, b) =>
+      new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+    console.log(
+      `✅ Retrieved ${allTransactions.length} unique transactions from ` +
+      `${transactions.length} transaction, ${deposits.length} deposit, and ${activationFees.length} fee rows`
+    );
 
     // Enrich transactions with account username for admin cards
     try {
@@ -3644,55 +3764,100 @@ router.get('/transactions', checkAdmin, async (req, res) => {
       };
 
       if (allTransactions.length > 0) {
-        const { data: users, error: usersError } = await supabase
-          .from('users')
-          .select('id, username, phone_number');
-
-        if (usersError) {
-          console.warn('⚠️ Could not enrich transaction usernames:', usersError.message);
-        } else {
-          const usernameById = new Map((users || []).map((u) => [u.id, u.username]));
-          const usernameByPhone = new Map((users || []).map((u) => [normalizePhone(u.phone_number), u.username]));
-          allTransactions = allTransactions.map((tx) => ({
-            ...tx,
-            username:
-              tx.username ||
-              (tx.user_id ? usernameById.get(tx.user_id) || null : null) ||
-              (tx.phone_number ? usernameByPhone.get(normalizePhone(tx.phone_number)) || null : null)
-          }));
-        }
+        const users = await fetchAllAdminTableRows('users');
+        const usernameById = new Map(users.map((u) => [u.id, u.username]));
+        const usernameByPhone = new Map(users.map((u) => [normalizePhone(u.phone_number), u.username]));
+        allTransactions = allTransactions.map((tx) => ({
+          ...tx,
+          username:
+            tx.username ||
+            (tx.user_id ? usernameById.get(tx.user_id) || null : null) ||
+            (tx.phone_number ? usernameByPhone.get(normalizePhone(tx.phone_number)) || null : null)
+        }));
       }
     } catch (enrichErr) {
       console.warn('⚠️ Username enrichment failed:', enrichErr.message);
     }
 
-    // Also fetch activation_fees table
-    let activationFees = [];
-    try {
-      const { data: fees, error: feeError } = await supabase
-        .from('activation_fees')
-        .select('*')
-        .order('created_at', { ascending: false });
-
-      if (!feeError && fees) {
-        activationFees = fees;
-        console.log(`✅ Retrieved ${fees.length} activation fees`);
-      }
-    } catch (feeErr) {
-      console.warn('⚠️ Could not fetch activation_fees:', feeErr.message);
-    }
-
     res.json({ 
       success: true, 
       transactions: allTransactions,
-      activation_fees: activationFees
+      activation_fees: activationFees,
+      total: allTransactions.length,
+      source_counts: {
+        transactions: transactions.length,
+        deposits: deposits.length,
+        activation_fees: activationFees.length,
+      },
     });
   } catch (error) {
     console.error('❌ Get transactions error:', error);
-    res.json({ 
-      success: true, 
-      transactions: [],
-      message: 'Could not fetch transactions'
+    res.status(500).json({
+      success: false,
+      error: error.message || 'Could not fetch all transactions',
+    });
+  }
+});
+
+router.post('/transactions/cancel-all-pending', checkAdmin, async (req, res) => {
+  try {
+    if (!supabase) {
+      return res.status(503).json({ success: false, error: 'Database is unavailable' });
+    }
+
+    const updatedAt = new Date().toISOString();
+    const results = await Promise.all([
+      supabase.from('transactions')
+        .update({ status: 'failed', updated_at: updatedAt })
+        .eq('status', 'pending')
+        .in('type', ['deposit', 'activation', 'priority', 'activation_fee', 'priority_fee'])
+        .select('id', { count: 'exact' }),
+      supabase.from('deposits')
+        .update({ status: 'failed', updated_at: updatedAt })
+        .eq('status', 'pending')
+        .select('id', { count: 'exact' }),
+      supabase.from('activation_fees')
+        .update({ status: 'failed', updated_at: updatedAt })
+        .eq('status', 'pending')
+        .in('fee_type', ['activation', 'priority'])
+        .select('id', { count: 'exact' }),
+    ]);
+
+    const tableNames = ['transactions', 'deposits', 'activation_fees'];
+    const errors = {};
+    const updatedCounts = {};
+    results.forEach((result, index) => {
+      const tableName = tableNames[index];
+      if (result.error) {
+        errors[tableName] = result.error.message;
+      } else {
+        updatedCounts[tableName] = result.count ?? result.data?.length ?? 0;
+      }
+    });
+
+    if (Object.keys(errors).length > 0) {
+      console.error('❌ Partial failure cancelling pending transactions:', errors);
+      return res.status(500).json({
+        success: false,
+        error: 'Some pending payment records could not be marked failed',
+        errors,
+        updatedCounts,
+      });
+    }
+
+    const totalUpdated = Object.values(updatedCounts).reduce((sum, count) => sum + count, 0);
+    console.log(`✅ Marked ${totalUpdated} pending deposit/fee records failed; withdrawals were not changed`);
+    return res.json({
+      success: true,
+      updatedCounts,
+      totalUpdated,
+      withdrawalsExcluded: true,
+    });
+  } catch (error) {
+    console.error('❌ Cancel pending transactions error:', error.message);
+    return res.status(500).json({
+      success: false,
+      error: error.message || 'Failed to cancel pending payment records',
     });
   }
 });

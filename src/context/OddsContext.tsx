@@ -47,6 +47,44 @@ const sortGamesAdminFirst = (games: GameOdds[]) => (
   ))
 );
 
+const eastAfricaHourFormatter = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "Africa/Nairobi",
+  hour: "2-digit",
+  hourCycle: "h23",
+});
+
+const isEveningKickoff = (time: string) => {
+  const date = new Date(time);
+  if (Number.isNaN(date.getTime())) return false;
+  const hour = Number(eastAfricaHourFormatter.format(date));
+  return hour >= 19 || hour <= 1;
+};
+
+const transformGames = (rows: any[]): GameOdds[] => rows.map((g) => ({
+  id: g.game_id || g.id,
+  league: g.league || '',
+  homeTeam: g.home_team,
+  awayTeam: g.away_team,
+  homeOdds: parseFloat(g.home_odds) || 2.0,
+  drawOdds: parseFloat(g.draw_odds) || 3.0,
+  awayOdds: parseFloat(g.away_odds) || 3.0,
+  time: g.scheduled_time || g.time || new Date().toISOString(),
+  status: g.status || 'upcoming',
+  markets: g.markets || {},
+  homeScore: g.home_score || 0,
+  awayScore: g.away_score || 0,
+  minute: g.minute || 0,
+  seconds: 0,
+  kickoffStartTime: g.kickoff_start_time || undefined,
+  isKickoffStarted: g.is_kickoff_started || false,
+  gamePaused: g.game_paused || false,
+  kickoffPausedAt: g.kickoff_paused_at || undefined,
+  isHalftime: g.is_halftime || false,
+  sport: g.sport || 'football',
+  isHot: g.is_hot || false,
+  isAdminAdded: g.is_admin_added === true,
+}));
+
 const readCachedGames = (): GameOdds[] => {
   try {
     const cached = localStorage.getItem(GAME_CACHE_KEY);
@@ -76,10 +114,21 @@ const readCachedGames = (): GameOdds[] => {
 const writeCachedGames = (games: GameOdds[]) => {
   try {
     localStorage.removeItem(LEGACY_GAME_CACHE_KEY);
-    // Only cache upcoming games for fast first paint. Live scores/minutes always
-    // come from the server so no browser can show stale values.
-    const upcoming = games.filter((game) => game.status === "upcoming").slice(0, 300);
-    localStorage.setItem(GAME_CACHE_KEY, JSON.stringify(upcoming));
+    const now = Date.now();
+    const upcoming = games
+      .filter((game) => game.status === "upcoming" && new Date(game.time).getTime() > now)
+      .sort((a, b) => (
+        Number(Boolean(b.isAdminAdded)) - Number(Boolean(a.isAdminAdded)) ||
+        Number(isEveningKickoff(b.time)) - Number(isEveningKickoff(a.time)) ||
+        new Date(a.time).getTime() - new Date(b.time).getTime()
+      ));
+    const adminGames = upcoming.filter((game) => game.isAdminAdded);
+    const otherGames = upcoming.filter((game) => !game.isAdminAdded);
+    const cachedGames = [
+      ...adminGames,
+      ...otherGames.slice(0, Math.max(0, 300 - adminGames.length)),
+    ];
+    localStorage.setItem(GAME_CACHE_KEY, JSON.stringify(cachedGames));
   } catch (error) {
     console.warn("Unable to cache games:", error);
   }
@@ -204,40 +253,34 @@ export function OddsProvider({ children }: { children: ReactNode }) {
       console.log('🔄 Fetching fresh games from:', apiUrl);
 
       const showFirstPage = (firstPage: any[]) => {
-        const firstGames: GameOdds[] = firstPage.map((g: any) => ({
-          id: g.game_id || g.id,
-          league: g.league || '',
-          homeTeam: g.home_team,
-          awayTeam: g.away_team,
-          homeOdds: parseFloat(g.home_odds) || 2.0,
-          drawOdds: parseFloat(g.draw_odds) || 3.0,
-          awayOdds: parseFloat(g.away_odds) || 3.0,
-          time: g.scheduled_time || g.time || new Date().toISOString(),
-          status: g.status || 'upcoming',
-          markets: g.markets || {},
-          homeScore: g.home_score || 0,
-          awayScore: g.away_score || 0,
-          minute: g.minute || 0,
-          seconds: 0,
-          kickoffStartTime: g.kickoff_start_time || undefined,
-          isKickoffStarted: g.is_kickoff_started || false,
-          gamePaused: g.game_paused || false,
-          kickoffPausedAt: g.kickoff_paused_at || undefined,
-          isHalftime: g.is_halftime || false,
-          sport: g.sport || 'football',
-          isHot: g.is_hot || false,
-          isAdminAdded: g.is_admin_added === true,
-        }));
+        const firstGames = transformGames(firstPage);
         const visibleGames = mergePendingLocalGames([...gamesRef.current, ...firstGames]);
         setGames(visibleGames);
         gamesRef.current = visibleGames;
+        writeCachedGames(visibleGames);
         setIsLoading(false);
         console.log('⚡ Rendered first game page:', visibleGames.length);
       };
 
+      try {
+        const response = await fetch(
+          `${apiUrl}/admin/games?page=0&page_size=500&status=upcoming&priority=true`
+        );
+        if (!response.ok) {
+          throw new Error(`Prioritized games request failed with HTTP ${response.status}`);
+        }
+        const data = await response.json();
+        if (!data.success || !Array.isArray(data.games)) {
+          throw new Error('Prioritized games response did not contain a valid page');
+        }
+        showFirstPage(data.games);
+      } catch (error) {
+        console.warn('Prioritized games request failed; continuing with the full games list:', error);
+      }
+
       const statuses = ["upcoming", "live", "finished"];
       const statusResults = await Promise.all(statuses.map((status) => (
-        fetchAllGames(apiUrl, undefined, showFirstPage, status)
+        fetchAllGames(apiUrl, undefined, status === "upcoming" ? showFirstPage : undefined, status)
       )));
       const data = {
         success: statusResults.every((result) => result.success),
@@ -256,30 +299,7 @@ export function OddsProvider({ children }: { children: ReactNode }) {
           );
           
           // Transform database games to GameOdds format
-          const transformedGames: GameOdds[] = data.games.map((g: any) => ({
-            id: g.game_id || g.id,
-            league: g.league || '',
-            homeTeam: g.home_team,
-            awayTeam: g.away_team,
-            homeOdds: parseFloat(g.home_odds) || 2.0,
-            drawOdds: parseFloat(g.draw_odds) || 3.0,
-            awayOdds: parseFloat(g.away_odds) || 3.0,
-            time: g.scheduled_time || g.time || new Date().toISOString(),
-            status: g.status || 'upcoming',
-            markets: g.markets || {},
-            homeScore: g.home_score || 0,
-            awayScore: g.away_score || 0,
-            minute: g.minute || 0,
-            seconds: 0, // Initialize seconds to 0 - calculated on frontend
-            kickoffStartTime: g.kickoff_start_time || undefined,
-            isKickoffStarted: g.is_kickoff_started || false,
-            gamePaused: g.game_paused || false,
-            kickoffPausedAt: g.kickoff_paused_at || undefined,
-            isHalftime: g.is_halftime || false,
-            sport: g.sport || 'football',
-            isHot: g.is_hot || false,
-            isAdminAdded: g.is_admin_added === true,
-          }));
+          const transformedGames = transformGames(data.games);
           
           // Remove duplicates by ID and sort by ID for stable ordering to prevent reranking/collision issues
           const seenIds = new Set<string>();
@@ -491,7 +511,7 @@ export function OddsProvider({ children }: { children: ReactNode }) {
   // }, []);
 
   const refreshGames = async () => {
-    if (refreshInProgressRef.current) return;
+    if (refreshInProgressRef.current || fetchInProgressRef.current) return;
     refreshInProgressRef.current = true;
 
     try {
@@ -520,29 +540,7 @@ export function OddsProvider({ children }: { children: ReactNode }) {
           }
 
           // Transform database games to GameOdds format
-          const transformedGames: GameOdds[] = data.games.map((g: any) => ({
-            id: g.game_id || g.id,
-            league: g.league || '',
-            homeTeam: g.home_team,
-            awayTeam: g.away_team,
-            homeOdds: parseFloat(g.home_odds) || 2.0,
-            drawOdds: parseFloat(g.draw_odds) || 3.0,
-            awayOdds: parseFloat(g.away_odds) || 3.0,
-            time: g.scheduled_time || g.time || new Date().toISOString(),
-            status: g.status || 'upcoming',
-            markets: g.markets || {},
-            homeScore: g.home_score || 0,
-            awayScore: g.away_score || 0,
-            minute: g.minute || 0,
-            seconds: 0, // Initialize seconds to 0 - calculated on frontend
-            kickoffStartTime: g.kickoff_start_time || undefined,
-            isKickoffStarted: g.is_kickoff_started || false,
-            gamePaused: g.game_paused || false,
-            kickoffPausedAt: g.kickoff_paused_at || undefined,
-            isHalftime: g.is_halftime || false,
-            isAdminAdded: g.is_admin_added === true,
-            isHot: g.is_hot || false,
-          }));
+          const transformedGames = transformGames(data.games);
           
           // Remove duplicates by ID and sort by ID for stable ordering to prevent reranking/collision issues
           const seenIds = new Set<string>();

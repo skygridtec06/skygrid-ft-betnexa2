@@ -18,6 +18,7 @@ export interface User {
   withdrawalActivationDate?: string | null;
   betnexaId?: string | null;
   isBanned?: boolean;
+  isAdmin?: boolean;
 }
 
 interface UserManagementContextType {
@@ -100,6 +101,7 @@ export function UserManagementProvider({ children }: { children: ReactNode }) {
             withdrawalActivationDate: u.withdrawal_activation_date || null,
             betnexaId: u.betnexa_id || null,
             isBanned: u.is_banned || false,
+            isAdmin: u.is_admin || false,
           };
         });
 

@@ -8,6 +8,7 @@
  */
 
 const https = require('https');
+const supabase = require('./database');
 
 const TEXTSMS_ENDPOINT_HOSTNAME = 'sms.textsms.co.ke';
 const TEXTSMS_ENDPOINT_PATH = '/api/services/sendsms/';
@@ -92,6 +93,18 @@ async function sendSms(phone, message) {
   const apiKey = (process.env.TEXTSMS_API_KEY || '').trim();
   const partnerId = (process.env.TEXTSMS_PARTNER_ID || '').trim();
   const shortcode = (process.env.TEXTSMS_SHORTCODE || '').trim() || 'TextSMS';
+  const mobile = normalizePhone(phone);
+  const log = await createSmsHistoryEntry({
+    recipient: String(phone || ''),
+    normalizedRecipient: mobile,
+    message: String(message || ''),
+    shortcode,
+  });
+
+  const finish = async (status, details = {}) => {
+    if (log?.id) await updateSmsHistoryEntry(log.id, { status, ...details });
+    return status === 'sent';
+  };
 
   console.log(`\n[SMS] ========== SEND SMS ==========`);
   console.log(`[SMS] To: ${phone}`);
@@ -107,16 +120,15 @@ async function sendSms(phone, message) {
     console.error(`[SMS] TEXTSMS_API_KEY env: ${process.env.TEXTSMS_API_KEY ? 'SET' : 'NOT SET'}`);
     console.error(`[SMS] TEXTSMS_PARTNER_ID env: ${process.env.TEXTSMS_PARTNER_ID ? 'SET' : 'NOT SET'}`);
     console.log(`[SMS] ================================\n`);
-    return false;
+    return finish('failed', { error_message: 'TextSMS API credentials are not configured' });
   }
 
-  const mobile = normalizePhone(phone);
   console.log(`[SMS] Phone normalization: ${phone} → ${mobile}`);
 
   if (!mobile || mobile.length < 10) {
     console.error(`❌ [SMS] Invalid phone number after normalization: ${phone} → ${mobile}`);
     console.log(`[SMS] ================================\n`);
-    return false;
+    return finish('failed', { error_message: 'Invalid recipient phone number' });
   }
 
   const payload = {
@@ -133,54 +145,94 @@ async function sendSms(phone, message) {
   if (!result) {
     console.error(`❌ [SMS] No response from TextSMS API for mobile: ${mobile}`);
     console.log(`[SMS] ================================\n`);
-    return false;
+    return finish('failed', { error_message: 'No response from TextSMS API' });
   }
 
   console.log(`[SMS] Result received:`, typeof result, Object.keys(result || {}).slice(0, 5));
 
-  // Check multiple possible response formats from TextSMS
-  let success = false;
-  let responseCode = null;
+  const response = Array.isArray(result.responses) ? result.responses[0] : result;
+  const responseCode = response?.['response-code'] ?? response?.['respose-code'] ??
+    response?.response_code ?? response?.status ?? null;
+  const responseDescription = response?.['response-description'] ??
+    response?.response_description ?? response?.message ?? null;
+  const normalizedCode = String(responseCode ?? '').trim();
+  let success = ['200', '0'].includes(normalizedCode) ||
+    response?.status === 'success' || response?.success === true ||
+    result.status === 'success' || result.success === true;
+  const providerErrorText = String(responseDescription || result.raw || result.error || '');
+  const lowCredits = normalizedCode === '1004' || /1004|low.*credits|insufficient.*credits/i.test(providerErrorText);
 
-  // Format 1: { responses: [{ "response-code": 200 }] }
-  if (result.responses && Array.isArray(result.responses) && result.responses.length > 0) {
-    responseCode = result.responses[0]['response-code'] || result.responses[0].response_code || result.responses[0].status;
-    console.log(`[SMS] Response format 1 detected. Code: ${responseCode}`);
-    success = responseCode === 200 || responseCode === '200' || responseCode === 0 || responseCode === '0';
-  }
-
-  // Format 2: { "response-code": 200 }
-  if (!success && (result['response-code'] || result.response_code || result.status)) {
-    responseCode = result['response-code'] || result.response_code || result.status;
-    console.log(`[SMS] Response format 2 detected. Code: ${responseCode}`);
-    success = responseCode === 200 || responseCode === '200' || responseCode === 0 || responseCode === '0';
-  }
-
-  // Format 3: { status: "success" } or { success: true }
-  if (!success && (result.status === 'success' || result.success === true)) {
-    console.log(`[SMS] Response format 3 detected (success status).`);
-    success = true;
-  }
-
-  // Format 4: String response "OK" or "Success"
   if (!success && typeof result.raw === 'string') {
-    const rawUpper = (result.raw || '').toUpperCase();
-    if (rawUpper.includes('SUCCESS') || rawUpper.includes('OK') || rawUpper.includes('SENT')) {
-      console.log(`[SMS] Response format 4 detected (string success).`);
-      success = true;
-    }
+    const rawUpper = result.raw.toUpperCase();
+    success = /\bSUCCESS\b|\bOK\b/.test(rawUpper) &&
+      !/\bFAIL(?:ED)?\b|\bERROR\b|\bNOT SENT\b/.test(rawUpper);
   }
+
+  const providerMessageId = response?.messageid ?? response?.messageId ?? null;
+  const errorMessage = lowCredits
+    ? 'TextSMS account has low bulk SMS credits'
+    : String(responseDescription || result.error || result.raw || 'TextSMS rejected the message');
+  const historyDetails = {
+    provider_message_id: providerMessageId === null ? null : String(providerMessageId),
+    response_code: normalizedCode || null,
+    response_description: responseDescription ? String(responseDescription) : null,
+    provider_response: result,
+    error_message: success ? null : errorMessage,
+  };
 
   if (success) {
     console.log(`✅ [SMS] Message sent successfully → ${mobile} (Code: ${responseCode})`);
     console.log(`[SMS] ================================\n`);
-    return true;
+    return finish('sent', historyDetails);
   }
 
   console.error(`❌ [SMS] TextSMS failed for ${mobile}`);
   console.error(`[SMS] Full response:`, JSON.stringify(result).substring(0, 500));
   console.log(`[SMS] ================================\n`);
-  return false;
+  return finish('failed', historyDetails);
+}
+
+async function createSmsHistoryEntry({ recipient, normalizedRecipient, message, shortcode }) {
+  if (!supabase) {
+    console.error('[SMS_HISTORY] Cannot save SMS history: Supabase client is unavailable');
+    return null;
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('sms_history')
+      .insert({
+        recipient,
+        normalized_recipient: normalizedRecipient,
+        message,
+        shortcode,
+        provider: 'TextSMS',
+        status: 'pending',
+      })
+      .select('id')
+      .single();
+
+    if (error) {
+      console.error('[SMS_HISTORY] Failed to save pending SMS:', error.message);
+      return null;
+    }
+    return data;
+  } catch (error) {
+    console.error('[SMS_HISTORY] Failed to save pending SMS:', error.message);
+    return null;
+  }
+}
+
+async function updateSmsHistoryEntry(id, updates) {
+  try {
+    const { error } = await supabase
+      .from('sms_history')
+      .update({ ...updates, updated_at: new Date().toISOString() })
+      .eq('id', id);
+    if (error) console.error('[SMS_HISTORY] Failed to update SMS status:', error.message);
+  } catch (error) {
+    console.error('[SMS_HISTORY] Failed to update SMS status:', error.message);
+  }
 }
 
 // ---------------------------------------------------------------------------
