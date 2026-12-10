@@ -11,6 +11,7 @@ import { useOdds } from "@/context/OddsContext";
 import { useUser } from "@/context/UserContext";
 import { getPicksFromUrl } from "@/lib/shareableLinks";
 import { buildApiUrl } from "@/lib/api";
+import { sortGamesByKickoffTime } from "@/lib/gameSorting";
 
 type MatchView = "hot" | "upcoming" | "live" | "ended";
 
@@ -26,38 +27,6 @@ const getMarketFromType = (type: string): string => {
   if (type.startsWith('htft')) return 'HT/FT';
   if (type.startsWith('cs')) return 'CS';
   return '1X2';
-};
-
-const eastAfricaHourFormatter = new Intl.DateTimeFormat("en-GB", {
-  timeZone: "Africa/Nairobi",
-  hour: "2-digit",
-  hourCycle: "h23",
-});
-
-const isEveningKickoff = (time: string) => {
-  const date = new Date(time);
-  if (Number.isNaN(date.getTime())) return false;
-  const hour = Number(eastAfricaHourFormatter.format(date));
-  return hour >= 19 || hour <= 1;
-};
-
-// Prioritize admin-added games, then evening kickoffs, then the nearest kickoff.
-const sortGamesByKickoffTime = (games: any[]) => {
-  return [...games].sort((a, b) => {
-    try {
-      const adminPriority = Number(Boolean(b.isAdminAdded)) - Number(Boolean(a.isAdminAdded));
-      if (adminPriority !== 0) return adminPriority;
-
-      const eveningPriority = Number(isEveningKickoff(b.time)) - Number(isEveningKickoff(a.time));
-      if (eveningPriority !== 0) return eveningPriority;
-
-      const timeA = new Date(a.time).getTime();
-      const timeB = new Date(b.time).getTime();
-      return timeA - timeB; // Earlier times first (upcoming)
-    } catch (e) {
-      return 0; // If time parsing fails, maintain order
-    }
-  });
 };
 
 const sortEndedGames = (games: any[]) => {

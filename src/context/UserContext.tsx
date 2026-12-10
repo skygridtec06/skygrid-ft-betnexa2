@@ -31,9 +31,17 @@ interface UserContextType {
   login: (userData: UserProfile) => Promise<void>;
   logout: () => Promise<void>;
   loginWithSupabase: (phone: string, password: string) => Promise<UserProfile | null>;
-  signupWithSupabase: (userData: any) => Promise<UserProfile | null>;
+  signupWithSupabase: (userData: SignupInput) => Promise<UserProfile>;
   refreshUserData: () => Promise<void>;  // Refresh user data from backend
 }
+
+type SignupInput = {
+  name?: string;
+  username?: string;
+  email?: string;
+  phone: string;
+  password: string;
+};
 
 const UserContext = createContext<UserContextType | undefined>(undefined);
 
@@ -283,9 +291,10 @@ export function UserProvider({ children }: { children: ReactNode }) {
   };
 
   // Signup with backend API
-  const signupWithSupabase = async (userData: any): Promise<UserProfile | null> => {
+  const signupWithSupabase = async (userData: SignupInput): Promise<UserProfile> => {
+    let response: Response;
     try {
-      const response = await fetch(`${import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke'}/api/auth/signup`, {
+      response = await fetch(`${import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke'}/api/auth/signup`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -297,21 +306,18 @@ export function UserProvider({ children }: { children: ReactNode }) {
           password: userData.password,
         }),
       });
-
-      const data = await response.json();
-      
-      if (!response.ok || !data.success) {
-        console.error('Signup failed:', data.message);
-        return null;
-      }
-
-      // Create session for this device
-      await login(data.user);
-      return data.user;
     } catch (error) {
-      console.error('Signup error:', error);
-      return null;
+      console.error('Signup request failed:', error);
+      throw new Error('Could not reach the signup service. Please try again with the same details.');
     }
+
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data?.success || !data.user) {
+      throw new Error(data?.message || `Signup failed (HTTP ${response.status}). Please try again.`);
+    }
+
+    await login(data.user);
+    return data.user;
   };
 
   // Refresh user data from backend (for admin updates to reflect in real-time)

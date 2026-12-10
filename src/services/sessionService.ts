@@ -34,25 +34,6 @@ class SessionService {
       const storedDeviceName = localStorage.getItem(`betnexa_device_name_${userId}`);
       const finalDeviceName = deviceName || storedDeviceName || this.generateDeviceName();
 
-      // Save to Supabase sessions table
-      const { data, error } = await supabase
-        .from('sessions')
-        .insert({
-          user_id: userId,
-          token: sessionId,
-          expires_at: expiresAt.toISOString(),
-          user_agent: userAgent,
-          created_at: now.toISOString(),
-          last_activity_at: now.toISOString(),
-        })
-        .select()
-        .single();
-
-      if (error) {
-        console.error('Failed to create session:', error);
-        return null;
-      }
-
       const sessionData: SessionData = {
         sessionId,
         userId,
@@ -62,9 +43,27 @@ class SessionService {
         createdAt: now,
       };
 
-      // Store session token locally (not user data, just session)
       localStorage.setItem(this.SESSION_KEY, JSON.stringify(sessionData));
       localStorage.setItem(`betnexa_device_name_${userId}`, finalDeviceName);
+
+      void supabase
+        .from('sessions')
+        .insert({
+          user_id: userId,
+          token: sessionId,
+          expires_at: expiresAt.toISOString(),
+          user_agent: userAgent,
+          created_at: now.toISOString(),
+          last_activity_at: now.toISOString(),
+        })
+        .then(({ error }) => {
+          if (error) {
+            console.error('Session is active locally, but server tracking failed:', error);
+          }
+        })
+        .catch((error) => {
+          console.error('Session is active locally, but server tracking failed:', error);
+        });
 
       console.log(`✅ Session created: ${finalDeviceName}`);
       return sessionData;

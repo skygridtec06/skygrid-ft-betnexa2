@@ -35,21 +35,68 @@ const findUserByPhone = async (phone) => {
   if (!normalizedPhone) {
     return { user: null, error: null };
   }
+  const internationalPhone = `254${normalizedPhone.slice(1)}`;
+  const phoneVariants = [normalizedPhone, internationalPhone, `+${internationalPhone}`];
 
   const result = await withRetry(async () => (
     supabase
       .from('users')
       .select('*')
-      .eq('phone_number', normalizedPhone)
-      .limit(1)
+      .in('phone_number', phoneVariants)
+      .limit(3)
   ));
 
   if (result.error) {
     return { user: null, error: result.error };
   }
 
-  const user = Array.isArray(result.data) && result.data.length > 0 ? result.data[0] : null;
+  const user = Array.isArray(result.data) && result.data.length > 0
+    ? result.data.find((candidate) => normalizeKenyanPhone(candidate.phone_number) === normalizedPhone) || result.data[0]
+    : null;
   return { user, error: null };
+};
+
+const toAuthUser = (user) => ({
+  id: user.id,
+  name: user.username,
+  email: user.email || '',
+  phone: user.phone_number,
+  password: user.password,
+  username: user.username,
+  verified: Boolean(user.is_verified),
+  level: user.role === 'admin' ? 'Admin' : 'Member',
+  joinDate: new Date(user.created_at || Date.now()).toLocaleDateString(),
+  totalBets: Number(user.total_bets) || 0,
+  totalWinnings: Number(user.total_winnings) || 0,
+  accountBalance: Number(user.account_balance) || 0,
+  stakeableBalance: Number(user.stakeable_balance) || Number(user.account_balance) || 0,
+  withdrawableBalance: Number(user.withdrawable_balance) || 0,
+  withdrawalActivated: Boolean(user.withdrawal_activated),
+  withdrawalActivationDate: user.withdrawal_activation_date || null,
+  isAdmin: Boolean(user.is_admin),
+  betnexaId: user.betnexa_id || null,
+});
+
+const respondWithExistingAccount = (res, user, password) => {
+  if (user.is_banned) {
+    return res.status(403).json({
+      success: false,
+      message: 'Your account has been banned. Please contact support for assistance.',
+    });
+  }
+
+  if (user.password !== password) {
+    return res.status(409).json({
+      success: false,
+      message: 'An account with this phone number already exists. Log in with your password or recover your account.',
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    alreadyRegistered: true,
+    user: toAuthUser(user),
+  });
 };
 
 /**
@@ -154,26 +201,7 @@ router.post('/login', async (req, res) => {
     // Return user data
     return res.json({
       success: true,
-      user: {
-        id: user.id,
-        name: user.username,
-        email: user.email || '',
-        phone: user.phone_number,
-        password: user.password,
-        username: user.username,
-        verified: user.is_verified,
-        level: user.role === 'admin' ? 'Admin' : 'Member',
-        joinDate: new Date(user.created_at).toLocaleDateString(),
-        totalBets: user.total_bets || 0,
-        totalWinnings: user.total_winnings || 0,
-        accountBalance: parseFloat(user.account_balance) || 0,
-        stakeableBalance: parseFloat(user.stakeable_balance) || parseFloat(user.account_balance) || 0,
-        withdrawableBalance: parseFloat(user.withdrawable_balance) || 0,
-        withdrawalActivated: user.withdrawal_activated || false,
-        withdrawalActivationDate: user.withdrawal_activation_date,
-        isAdmin: user.is_admin || false,
-        betnexaId: user.betnexa_id || null,
-      }
+      user: toAuthUser(user),
     });
   } catch (error) {
     console.error('Login error:', error);
@@ -225,10 +253,7 @@ router.post('/signup', async (req, res) => {
     }
 
     if (existingUser) {
-      return res.status(409).json({
-        success: false,
-        message: 'User with this phone number already exists'
-      });
+      return respondWithExistingAccount(res, existingUser, password);
     }
 
     // Generate unique BETNEXA ID for this user
@@ -265,10 +290,26 @@ router.post('/signup', async (req, res) => {
 
     if (createError || !newUser) {
       console.error('Signup insert error:', createError);
+      if (createError?.code === '23505') {
+        const { user: duplicateUser, error: duplicateLookupError } = await findUserByPhone(normalizedPhone);
+        if (duplicateLookupError) {
+          return res.status(500).json({
+            success: false,
+            message: 'Account creation could not be confirmed. Please retry with the same details.',
+          });
+        }
+        if (duplicateUser) {
+          return respondWithExistingAccount(res, duplicateUser, password);
+        }
+        return res.status(409).json({
+          success: false,
+          message: 'An account with this phone number or email already exists. Log in or use different details.',
+        });
+      }
+
       return res.status(500).json({
         success: false,
-        message: 'Failed to create user',
-        error: createError?.message
+        message: 'Failed to create user. Please try again.',
       });
     }
 
@@ -277,26 +318,7 @@ router.post('/signup', async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      user: {
-        id: newUser.id,
-        name: newUser.username,
-        email: newUser.email || '',
-        phone: newUser.phone_number,
-        password: newUser.password,
-        username: newUser.username,
-        verified: false,
-        level: 'Member',
-        joinDate: new Date().toLocaleDateString(),
-        totalBets: 0,
-        totalWinnings: 0,
-        accountBalance: 0,
-        stakeableBalance: 0,
-        withdrawableBalance: 0,
-        withdrawalActivated: false,
-        withdrawalActivationDate: null,
-        isAdmin: false,
-        betnexaId: newUser.betnexa_id || null,
-      }
+      user: toAuthUser(newUser),
     });
   } catch (error) {
     console.error('Signup error:', error);

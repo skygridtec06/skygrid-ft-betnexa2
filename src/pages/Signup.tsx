@@ -12,8 +12,8 @@ import { isCanonicalKenyanPhone } from "@/lib/phone";
 
 export default function Signup() {
   const navigate = useNavigate();
-  const { users, addUser } = useUserManagement();
-  const { login, signupWithSupabase } = useUser();
+  const { addUser } = useUserManagement();
+  const { signupWithSupabase } = useUser();
   const { syncBalance } = useBets();
 
   const [formData, setFormData] = useState({
@@ -39,16 +39,12 @@ export default function Signup() {
       newErrors.email = "Email is required";
     } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(formData.email)) {
       newErrors.email = "Invalid email format";
-    } else if (users.some((u) => u.email === formData.email)) {
-      newErrors.email = "Email already registered";
     }
 
     if (!formData.phone.trim()) {
       newErrors.phone = "Phone number is required";
     } else if (!isCanonicalKenyanPhone(formData.phone)) {
       newErrors.phone = "Use exactly 10 digits starting with 07 or 01";
-    } else if (users.some((u) => u.phone === formData.phone)) {
-      newErrors.phone = "Phone number already registered";
     }
 
     if (!formData.password) {
@@ -77,7 +73,6 @@ export default function Signup() {
     setIsSubmitting(true);
 
     try {
-      // First try to save to Supabase database
       const newUser = await signupWithSupabase({
         name: formData.name,
         email: formData.email,
@@ -85,95 +80,42 @@ export default function Signup() {
         password: formData.password,
       });
 
-      if (newUser) {
-        // Successfully registered in database with session created
-        // Also add to local context for immediate use
-        const localUser = {
-          id: newUser.id,
-          name: newUser.name,
-          email: newUser.email,
-          phone: newUser.phone,
-          password: newUser.password,
-          username: newUser.username,
-          verified: newUser.verified,
-          level: newUser.level,
-          joinDate: newUser.joinDate,
-          totalBets: newUser.totalBets,
-          totalWinnings: newUser.totalWinnings,
-          accountBalance: newUser.accountBalance,
-          withdrawalActivated: newUser.withdrawalActivated,
-          withdrawalActivationDate: newUser.withdrawalActivationDate,
-        };
-        addUser(localUser);
-        syncBalance(newUser.accountBalance);
+      addUser({
+        id: newUser.id,
+        name: newUser.name,
+        email: newUser.email,
+        phone: newUser.phone,
+        password: newUser.password,
+        username: newUser.username,
+        verified: newUser.verified,
+        level: newUser.level,
+        joinDate: newUser.joinDate,
+        totalBets: newUser.totalBets,
+        totalWinnings: newUser.totalWinnings,
+        accountBalance: newUser.accountBalance,
+        withdrawalActivated: newUser.withdrawalActivated,
+        withdrawalActivationDate: newUser.withdrawalActivationDate,
+      });
+      syncBalance(newUser.accountBalance);
+      setSuccess(true);
 
-        setSuccess(true);
-        setIsSubmitting(false);
-
-        setTimeout(() => {
-          // Restore pending picks from URL if they exist
-          try {
-            const pendingPicks = sessionStorage.getItem("pendingPicks");
-            if (pendingPicks) {
-              navigate(`/?picks=${pendingPicks}`);
-              sessionStorage.removeItem("pendingPicks");
-            } else {
-              navigate("/");
-            }
-          } catch (error) {
-            navigate("/");
-          }
-        }, 2000);
-      } else {
-        // Fallback to local registration if database fails
-        console.warn('Database signup failed, using local registration');
-        const localUser = {
-          id: `user${users.length + 1}`,
-          name: formData.name,
-          email: formData.email,
-          phone: formData.phone,
-          password: formData.password,
-          username: formData.name
-            .toLowerCase()
-            .replace(/\s+/g, "_")
-            .substring(0, 20),
-          verified: false,
-          level: "Bronze Member",
-          joinDate: new Date().toISOString().split("T")[0],
-          totalBets: 0,
-          totalWinnings: 0,
-          accountBalance: 0,
-          withdrawalActivated: false,
-          withdrawalActivationDate: null,
-        };
-
-        addUser(localUser);
-        login(localUser);
-        syncBalance(0);
-
-        setSuccess(true);
-        setIsSubmitting(false);
-
-        setTimeout(() => {
-          // Restore pending picks from URL if they exist
-          try {
-            const pendingPicks = sessionStorage.getItem("pendingPicks");
-            if (pendingPicks) {
-              navigate(`/?picks=${pendingPicks}`);
-              sessionStorage.removeItem("pendingPicks");
-            } else {
-              navigate("/");
-            }
-          } catch (error) {
-            navigate("/");
-          }
-        }, 2000);
+      try {
+        const pendingPicks = sessionStorage.getItem("pendingPicks");
+        if (pendingPicks) {
+          sessionStorage.removeItem("pendingPicks");
+          navigate(`/?picks=${pendingPicks}`);
+        } else {
+          navigate("/");
+        }
+      } catch {
+        navigate("/");
       }
     } catch (error) {
       console.error('Signup error:', error);
       setErrors({
-        form: 'Signup failed. Please try again.',
+        form: error instanceof Error ? error.message : 'Signup failed. Please try again.',
       });
+    } finally {
       setIsSubmitting(false);
     }
   };
@@ -205,11 +147,18 @@ export default function Signup() {
               <CheckCircle className="mx-auto h-12 w-12 text-green-500 mb-3" />
               <p className="font-medium text-green-600">Account Created Successfully!</p>
               <p className="text-sm text-muted-foreground mt-1">
-                Redirecting to login page...
+                Signing you in...
               </p>
             </div>
           ) : (
             <form onSubmit={handleSignup} className="space-y-4">
+              {errors.form && (
+                <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-600">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{errors.form}</span>
+                </div>
+              )}
+
               {/* Name */}
               <div>
                 <label className="text-sm font-medium text-foreground">Full Name</label>

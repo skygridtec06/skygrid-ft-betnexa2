@@ -41,7 +41,7 @@ async function generateUniqueBetnexaId(maxAttempts = 20) {
 
     if (error) {
       console.warn(`⚠️ Error checking betnexa_id uniqueness (attempt ${attempt + 1}):`, error.message);
-      continue;
+      throw error;
     }
 
     if (!data || data.length === 0) {
