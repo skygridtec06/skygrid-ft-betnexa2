@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { sortGamesByKickoffTime } from "@/lib/gameSorting";
+import { isApiManagedGameId, sortGamesByKickoffTime } from "@/lib/gameSorting";
 
 describe("upcoming game ordering", () => {
   it("orders by kickoff before admin-added priority", () => {
@@ -33,5 +33,10 @@ describe("upcoming game ordering", () => {
 
     expect(sortGamesByKickoffTime(games).map((game) => game.id)).toEqual(["admin", "api"]);
     expect(games.map((game) => game.id)).toEqual(["api", "admin"]);
+  });
+
+  it("does not treat an admin-added sport-prefixed game as API-managed", () => {
+    expect(isApiManagedGameId("bb-123", true)).toBe(false);
+    expect(isApiManagedGameId("af-123", false)).toBe(true);
   });
 });

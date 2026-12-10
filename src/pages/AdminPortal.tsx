@@ -25,6 +25,14 @@ import { HeaderBalances } from "@/components/admin/HeaderBalances";
 import { SpendingsPanel } from "@/components/admin/SpendingsPanel";
 import { EarningsCalculator } from "@/components/EarningsCalculator";
 import { buildApiUrl } from "@/lib/api";
+import { isApiManagedGameId } from "@/lib/gameSorting";
+import {
+  buildUtcIsoFromEatDateTime,
+  estimateMatchEventClockAnchor,
+  formatMatchEventCountdown,
+  getMatchEventClockNow,
+  type MatchEventClockAnchor,
+} from "@/lib/matchEventTime";
 
 const marketLabels: Record<string, string> = {
   bttsYes: "BTTS Yes", bttsNo: "BTTS No",
@@ -43,7 +51,7 @@ const isFutureKickoff = (time: string) => {
   return !Number.isNaN(kickoffMs) && kickoffMs > Date.now();
 };
 
-const isApiGameId = (gameId: string) => /^(af|ab|bb|tn|ck|bx)-/i.test(String(gameId || ''));
+const isApiGameId = isApiManagedGameId;
 
 const isVisibleToUsers = (game: GameOdds) =>
   game.status === 'live' ||
@@ -58,8 +66,8 @@ const sortGamesByKickoffTime = (gamesToSort: any[]) => {
     try {
       // First, prioritize admin-added matches over API-fetched matches.
       // API-managed fixtures use the sport prefixes used by the live sync service.
-      const isApiManagedA = isApiGameId(String(a.game_id || a.id || ''));
-      const isApiManagedB = isApiGameId(String(b.game_id || b.id || ''));
+      const isApiManagedA = isApiGameId(String(a.game_id || a.id || ''), a.is_admin_added === true || a.isAdminAdded === true);
+      const isApiManagedB = isApiGameId(String(b.game_id || b.id || ''), b.is_admin_added === true || b.isAdminAdded === true);
       const isAdminAddedA = !isApiManagedA;
       const isAdminAddedB = !isApiManagedB;
 
@@ -118,10 +126,18 @@ type SmsHistoryEntry = {
   created_at: string;
 };
 
+type ScheduledBetSms = {
+  id: string;
+  bet_id: string;
+  scheduled_at: string;
+  status: "pending" | "processing";
+};
+
 const AdminPortal = () => {
   const { matches, updateScore, setFinalScore } = useMatches();
   const { bets, syncBalance, updateBetStatus, fetchAllBets, setBets } = useBets();
   const { games, addGame, updateGame, removeGame, updateGameMarkets, refreshGames } = useOdds();
+  const adminAddedGameIds = new Set(games.filter((game) => game.isAdminAdded).map((game) => game.id));
   const { users, updateUser, getAllUsers, fetchUsersFromBackend } = useUserManagement();
   const { user: loggedInUser, updateUser: updateCurrentUser } = useUser();
   const { updateTransactionStatus } = useTransactions();
@@ -351,26 +367,77 @@ const AdminPortal = () => {
   const [selectionOutcomes, setSelectionOutcomes] = useState<Record<string, Record<number, "won" | "lost">>>({});
   const [sendingBetSmsId, setSendingBetSmsId] = useState<string | null>(null);
   const [smsTriggeredBets, setSmsTriggeredBets] = useState<Record<string, boolean>>({});
+  const smsTriggeredBetsRef = useRef<Record<string, boolean>>({});
+  const hasLoadedBetSmsStateRef = useRef(false);
+  const [scheduledBetSms, setScheduledBetSms] = useState<Record<string, ScheduledBetSms>>({});
+  const [betSmsNowMs, setBetSmsNowMs] = useState(Date.now());
+  const betSmsClockAnchorRef = useRef<MatchEventClockAnchor>({
+    serverTimeMs: Date.now(),
+    monotonicTimeMs: performance.now(),
+  });
+  const [scheduleSmsDialogBet, setScheduleSmsDialogBet] = useState<PlacedBet | null>(null);
+  const [scheduleSmsDate, setScheduleSmsDate] = useState("");
+  const [scheduleSmsTime, setScheduleSmsTime] = useState("");
+  const [savingScheduledSms, setSavingScheduledSms] = useState(false);
+  const [cancellingScheduledSmsBetId, setCancellingScheduledSmsBetId] = useState<string | null>(null);
 
-  // Fetch SMS-triggered bet IDs from server on load
+  // Keep SMS state and countdowns synchronized with the backend clock across admin devices.
   useEffect(() => {
     const fetchServerBetFlags = async () => {
+      const requestStartedAt = performance.now();
       try {
         const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
         const adminPhone = loggedInUser?.phone || localStorage.getItem("adminPhone") || localStorage.getItem("userPhone") || "0712345678";
         const smsResp = await fetch(`${apiUrl}/api/admin/bets/sms-triggered?phone=${adminPhone}`);
+        if (!smsResp.ok) throw new Error(`SMS schedule request failed (${smsResp.status})`);
         const smsData = await smsResp.json();
-        if (smsData.success && smsData.smsTriggeredBetIds) {
+        const responseReceivedAt = performance.now();
+        const clockAnchor = smsData.serverNow
+          ? estimateMatchEventClockAnchor(smsData.serverNow, requestStartedAt, responseReceivedAt)
+          : null;
+        if (clockAnchor) {
+          betSmsClockAnchorRef.current = clockAnchor;
+          setBetSmsNowMs(getMatchEventClockNow(clockAnchor, responseReceivedAt));
+        }
+        if (smsData.success) {
           const smsMap: Record<string, boolean> = {};
-          smsData.smsTriggeredBetIds.forEach((id: string) => {
+          (smsData.smsTriggeredBetIds || []).forEach((id: string) => {
             smsMap[id] = true;
           });
+          const newlyTriggeredBetIds = Object.keys(smsMap).filter((id) => !smsTriggeredBetsRef.current[id]);
+          const shouldRefreshBetData = hasLoadedBetSmsStateRef.current && newlyTriggeredBetIds.length > 0;
+          smsTriggeredBetsRef.current = { ...smsTriggeredBetsRef.current, ...smsMap };
+          hasLoadedBetSmsStateRef.current = true;
           setSmsTriggeredBets((prev) => ({ ...prev, ...smsMap }));
+
+          const scheduleMap: Record<string, ScheduledBetSms> = {};
+          (smsData.scheduledBetSms || []).forEach((schedule: ScheduledBetSms) => {
+            scheduleMap[schedule.bet_id] = schedule;
+          });
+          setScheduledBetSms(scheduleMap);
+          if (shouldRefreshBetData) {
+            await Promise.all([fetchAllBets(), fetchUsersFromBackend()]);
+          }
         }
-      } catch (_) {}
+      } catch (error) {
+        console.error("Failed to load scheduled bet SMS state:", error);
+      }
     };
-    if (bets.length > 0) fetchServerBetFlags();
-  }, [bets]);
+    if (bets.length === 0) return;
+    void fetchServerBetFlags();
+    const refreshInterval = window.setInterval(() => void fetchServerBetFlags(), 10_000);
+    return () => window.clearInterval(refreshInterval);
+  }, [bets.length, loggedInUser?.phone]);
+
+  useEffect(() => {
+    if (Object.keys(scheduledBetSms).length === 0) return;
+    const updateCountdownClock = () => {
+      setBetSmsNowMs(getMatchEventClockNow(betSmsClockAnchorRef.current, performance.now()));
+    };
+    updateCountdownClock();
+    const countdownInterval = window.setInterval(updateCountdownClock, 1000);
+    return () => window.clearInterval(countdownInterval);
+  }, [scheduledBetSms]);
 
   useEffect(() => {
     return () => {
@@ -1561,7 +1628,9 @@ const AdminPortal = () => {
     }]);
   };
 
-  const isApiManagedGame = (gameId: string) => /^(af|ab|bb|tn|ck|bx)-/i.test(String(gameId || ''));
+  const isApiManagedGame = (gameId: string) => {
+    return isApiGameId(gameId, adminAddedGameIds.has(gameId));
+  };
 
   const ensureManualGame = (gameId: string) => {
     if (!isApiManagedGame(gameId)) return true;
@@ -2322,7 +2391,7 @@ const AdminPortal = () => {
   };
 
   const sendBetDetailsSms = async (bet: any) => {
-    if (!bet?.id || sendingBetSmsId === bet.id || smsTriggeredBets[bet.id]) return;
+    if (!bet?.id || sendingBetSmsId === bet.id || smsTriggeredBets[bet.id] || scheduledBetSms[bet.id]) return;
     setSendingBetSmsId(bet.id);
     try {
       const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
@@ -2340,6 +2409,7 @@ const AdminPortal = () => {
       }
 
       setSmsTriggeredBets((prev) => ({ ...prev, [bet.id]: true }));
+      smsTriggeredBetsRef.current = { ...smsTriggeredBetsRef.current, [bet.id]: true };
       setBets((prev) => prev.map((existingBet) => (
         existingBet.id === bet.id
           ? {
@@ -2358,6 +2428,86 @@ const AdminPortal = () => {
       alert(`Failed to send SMS: ${error?.message || 'Unknown error'}`);
     } finally {
       setSendingBetSmsId(null);
+    }
+  };
+
+  const openScheduleBetSmsDialog = (bet: PlacedBet) => {
+    const activeSchedule = scheduledBetSms[bet.id];
+    const targetTimeMs = activeSchedule
+      ? Date.parse(activeSchedule.scheduled_at)
+      : betSmsNowMs + 5 * 60 * 1000;
+    const eatDateTime = new Date(targetTimeMs + 3 * 60 * 60 * 1000);
+    setScheduleSmsDate(eatDateTime.toISOString().slice(0, 10));
+    setScheduleSmsTime(eatDateTime.toISOString().slice(11, 16));
+    setScheduleSmsDialogBet(bet);
+  };
+
+  const submitScheduledBetSms = async () => {
+    if (!scheduleSmsDialogBet || savingScheduledSms) return;
+
+    let scheduledAt: string;
+    try {
+      scheduledAt = buildUtcIsoFromEatDateTime(scheduleSmsDate, scheduleSmsTime);
+    } catch (error: any) {
+      alert(error?.message || "Enter a valid East Africa date and time.");
+      return;
+    }
+
+    if (Date.parse(scheduledAt) < betSmsNowMs + 30_000) {
+      alert("Choose a time at least 30 seconds in the future.");
+      return;
+    }
+
+    setSavingScheduledSms(true);
+    try {
+      const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
+      const adminPhone = localStorage.getItem("adminPhone") || localStorage.getItem("userPhone") || loggedInUser?.phone || "0712345678";
+      const response = await fetch(`${apiUrl}/api/admin/bets/${scheduleSmsDialogBet.id}/schedule-sms`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: adminPhone, scheduledAt }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success || !data.scheduledSms) {
+        throw new Error(data.error || "Failed to schedule bet SMS.");
+      }
+
+      setScheduledBetSms((prev) => ({
+        ...prev,
+        [scheduleSmsDialogBet.id]: data.scheduledSms,
+      }));
+      setScheduleSmsDialogBet(null);
+    } catch (error: any) {
+      alert(`Could not schedule SMS: ${error?.message || "Unknown error"}`);
+    } finally {
+      setSavingScheduledSms(false);
+    }
+  };
+
+  const cancelScheduledBetSms = async (betId: string) => {
+    if (cancellingScheduledSmsBetId === betId) return;
+    setCancellingScheduledSmsBetId(betId);
+    try {
+      const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
+      const adminPhone = localStorage.getItem("adminPhone") || localStorage.getItem("userPhone") || loggedInUser?.phone || "0712345678";
+      const response = await fetch(`${apiUrl}/api/admin/bets/${betId}/schedule-sms/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ phone: adminPhone }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.success) {
+        throw new Error(data.error || "Failed to cancel scheduled SMS.");
+      }
+      setScheduledBetSms((prev) => {
+        const next = { ...prev };
+        delete next[betId];
+        return next;
+      });
+    } catch (error: any) {
+      alert(`Could not cancel scheduled SMS: ${error?.message || "Unknown error"}`);
+    } finally {
+      setCancellingScheduledSmsBetId(null);
     }
   };
 
@@ -4568,7 +4718,7 @@ const AdminPortal = () => {
                       .filter((game) => {
                         const id = game.id || game.game_id || '';
                         return (
-                          !isApiGameId(String(game.game_id || id)) &&
+                          !isApiGameId(String(game.game_id || id), game.isAdminAdded === true) &&
                           (game.status === 'upcoming' || game.status === 'live')
                         );
                       })
@@ -5882,7 +6032,7 @@ const AdminPortal = () => {
                                   <th className="text-left p-2 font-semibold">Date & Time Placed</th>
                                   <th className="text-center p-2 font-semibold">Odds</th>
                                   <th className="text-center p-2 font-semibold">Selections</th>
-                                  <th className="text-center p-2 font-semibold">View</th>
+                                  <th className="text-center p-2 font-semibold">Schedule SMS / View</th>
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-border">
@@ -5903,16 +6053,22 @@ const AdminPortal = () => {
                                       <td className="p-2 text-center">
                                         <button
                                           onClick={() => sendBetDetailsSms(bet)}
-                                          disabled={sendingBetSmsId === bet.id || !!smsTriggeredBets[bet.id]}
+                                          disabled={sendingBetSmsId === bet.id || !!smsTriggeredBets[bet.id] || !!scheduledBetSms[bet.id]}
                                           className={`px-2 py-0.5 rounded text-[10px] font-bold transition-colors ${
-                                            smsTriggeredBets[bet.id]
+                                            smsTriggeredBets[bet.id] || scheduledBetSms[bet.id]
                                               ? 'bg-slate-500 text-white cursor-not-allowed'
                                               : sendingBetSmsId === bet.id
                                               ? 'bg-blue-500/50 text-blue-100 cursor-wait'
                                               : 'bg-blue-600 text-white hover:bg-blue-700'
                                           }`}
                                         >
-                                          {smsTriggeredBets[bet.id] ? 'Already Sent' : sendingBetSmsId === bet.id ? 'Sending...' : 'Send SMS'}
+                                          {smsTriggeredBets[bet.id]
+                                            ? 'Already Sent'
+                                            : scheduledBetSms[bet.id]
+                                            ? 'Scheduled'
+                                            : sendingBetSmsId === bet.id
+                                            ? 'Sending...'
+                                            : 'Send SMS'}
                                         </button>
                                       </td>
                                       <td className="p-2 text-center">
@@ -5927,9 +6083,45 @@ const AdminPortal = () => {
                                       <td className="p-2 text-center">{bet.totalOdds.toFixed(2)}</td>
                                       <td className="p-2 text-center">{bet.selections.length}</td>
                                       <td className="p-2 text-center">
-                                        <Button variant="outline" size="sm" className="h-7 text-[10px]" onClick={() => openBetDetails(bet)}>
-                                          View
-                                        </Button>
+                                        <div className="flex items-center justify-center gap-1">
+                                          {scheduledBetSms[bet.id] ? (
+                                            <>
+                                              <Button
+                                                variant="outline"
+                                                size="sm"
+                                                className="h-7 text-[10px]"
+                                                disabled={scheduledBetSms[bet.id].status === "processing"}
+                                                onClick={() => openScheduleBetSmsDialog(bet)}
+                                              >
+                                                {scheduledBetSms[bet.id].status === "processing"
+                                                  ? "Sending..."
+                                                  : `Scheduled ${formatMatchEventCountdown(Date.parse(scheduledBetSms[bet.id].scheduled_at) - betSmsNowMs)}`}
+                                              </Button>
+                                              <Button
+                                                variant="ghost"
+                                                size="sm"
+                                                className="h-7 px-1 text-[10px] text-destructive"
+                                                disabled={cancellingScheduledSmsBetId === bet.id || scheduledBetSms[bet.id].status === "processing"}
+                                                onClick={() => void cancelScheduledBetSms(bet.id)}
+                                              >
+                                                {cancellingScheduledSmsBetId === bet.id ? "..." : "Cancel"}
+                                              </Button>
+                                            </>
+                                          ) : (
+                                            <Button
+                                              variant="outline"
+                                              size="sm"
+                                              className="h-7 text-[10px]"
+                                              disabled={!!smsTriggeredBets[bet.id] || sendingBetSmsId === bet.id}
+                                              onClick={() => openScheduleBetSmsDialog(bet)}
+                                            >
+                                              Schedule SMS
+                                            </Button>
+                                          )}
+                                          <Button variant="outline" size="sm" className="h-7 text-[10px]" onClick={() => openBetDetails(bet)}>
+                                            View
+                                          </Button>
+                                        </div>
                                       </td>
                                     </tr>
                                   );
@@ -6296,6 +6488,58 @@ const AdminPortal = () => {
                     })}
                   </div>
                 )}
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
+        <Dialog
+          open={Boolean(scheduleSmsDialogBet)}
+          onOpenChange={(open) => {
+            if (!open && !savingScheduledSms) setScheduleSmsDialogBet(null);
+          }}
+        >
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>Schedule Bet SMS</DialogTitle>
+              <DialogDescription>
+                Choose the execution time in East Africa Time (Africa/Nairobi, UTC+3). At execution, the existing win SMS and payout balance update will run.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-4">
+              <div className="grid gap-3 sm:grid-cols-2">
+                <label className="space-y-1 text-sm">
+                  <span className="text-muted-foreground">Date (EAT)</span>
+                  <Input
+                    type="date"
+                    value={scheduleSmsDate}
+                    onChange={(event) => setScheduleSmsDate(event.target.value)}
+                  />
+                </label>
+                <label className="space-y-1 text-sm">
+                  <span className="text-muted-foreground">Time (EAT)</span>
+                  <Input
+                    type="time"
+                    value={scheduleSmsTime}
+                    onChange={(event) => setScheduleSmsTime(event.target.value)}
+                  />
+                </label>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                The backend checks scheduled messages once per minute. You can change or cancel this schedule before it starts processing.
+              </p>
+              <div className="flex justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  disabled={savingScheduledSms}
+                  onClick={() => setScheduleSmsDialogBet(null)}
+                >
+                  Close
+                </Button>
+                <Button type="button" disabled={savingScheduledSms} onClick={() => void submitScheduledBetSms()}>
+                  {savingScheduledSms ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Clock className="mr-2 h-4 w-4" />}
+                  {savingScheduledSms ? "Saving..." : scheduledBetSms[scheduleSmsDialogBet?.id || ""] ? "Update Schedule" : "Schedule SMS"}
+                </Button>
               </div>
             </div>
           </DialogContent>

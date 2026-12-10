@@ -3,6 +3,10 @@ export interface KickoffSortable {
   isAdminAdded?: boolean;
 }
 
+export function isApiManagedGameId(gameId: string, isAdminAdded = false): boolean {
+  return !isAdminAdded && /^(af|ab|bb|tn|ck|bx)-/i.test(String(gameId || ""));
+}
+
 export function sortGamesByKickoffTime<T extends KickoffSortable>(games: T[]): T[] {
   return [...games].sort((a, b) => {
     const timeA = new Date(a.time).getTime();

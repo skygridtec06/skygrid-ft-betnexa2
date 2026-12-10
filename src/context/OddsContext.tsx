@@ -182,17 +182,18 @@ export function OddsProvider({ children }: { children: ReactNode }) {
     });
   };
 
+  // Avoid status-partitioned reads: a kickoff can change a game's status between
+  // requests, causing it to be absent from every status-filtered result.
   const fetchAllGames = useCallback(async (
     apiUrl: string,
     signal?: AbortSignal,
-    onFirstPage?: (games: any[]) => void,
-    status?: string
+    onFirstPage?: (games: any[]) => void
   ) => {
     const pageSize = 500;
     const allGames: any[] = [];
     const fetchPage = async (page: number) => {
       const response = await fetch(
-        `${apiUrl}/admin/games?page=${page}&page_size=${pageSize}${status ? `&status=${encodeURIComponent(status)}` : ''}`,
+        `${apiUrl}/admin/games?page=${page}&page_size=${pageSize}`,
         { signal, keepalive: true }
       );
       if (!response.ok) {
@@ -278,16 +279,8 @@ export function OddsProvider({ children }: { children: ReactNode }) {
         console.warn('Prioritized games request failed; continuing with the full games list:', error);
       }
 
-      const statuses = ["upcoming", "live", "finished"];
-      const statusResults = await Promise.all(statuses.map((status) => (
-        fetchAllGames(apiUrl, undefined, status === "upcoming" ? showFirstPage : undefined, status)
-      )));
-      const data = {
-        success: statusResults.every((result) => result.success),
-        games: statusResults.flatMap((result) => result.games),
-        total_games: statusResults.reduce((total, result) => total + result.total_games, 0),
-      };
-      console.log('📊 Loaded all status-filtered game pages');
+      const data = await fetchAllGames(apiUrl, undefined, showFirstPage);
+      console.log('📊 Loaded the complete game list');
 
       if (data.success && Array.isArray(data.games)) {
           console.log(
@@ -522,17 +515,8 @@ export function OddsProvider({ children }: { children: ReactNode }) {
       // than Supabase's 1,000-row response limit.
       const timeoutId = setTimeout(() => controller.abort(), 30000);
 
-      const statuses = ["upcoming", "live", "finished"];
-      const statusResults = await Promise.all(statuses.map((status) => (
-        fetchAllGames(`${apiUrl}/api`, controller.signal, undefined, status)
-      )));
+      const data = await fetchAllGames(`${apiUrl}/api`, controller.signal);
       clearTimeout(timeoutId);
-      const data = {
-        success: statusResults.every((result) => result.success),
-        games: statusResults.flatMap((result) => result.games),
-        total_games: statusResults.reduce((total, result) => total + result.total_games, 0),
-        pagination: { complete: true },
-      };
 
       if (data.success && Array.isArray(data.games)) {
           if (data.pagination?.complete !== true) {

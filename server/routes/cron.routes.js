@@ -15,6 +15,7 @@ const router = express.Router();
 const supabase = require('../services/database.js');
 const { sendInactivityReminderSms } = require('../services/smsService.js');
 const { runPendingMatchEventsCycle } = require('../services/matchScheduler');
+const { processDueScheduledBetSms } = require('../services/betSmsService');
 
 /**
  * Verify the incoming cron request is authorized.
@@ -139,14 +140,31 @@ router.get('/match-events-tick', async (req, res) => {
 
   try {
     console.log('\n⏰ [CRON] Match events tick started');
-    const result = await runPendingMatchEventsCycle();
+    const [matchEventsResult, scheduledBetSmsResult] = await Promise.allSettled([
+      runPendingMatchEventsCycle(),
+      processDueScheduledBetSms(),
+    ]);
 
-    if (!result.success) {
-      return res.status(500).json(result);
+    if (matchEventsResult.status === 'rejected' || scheduledBetSmsResult.status === 'rejected') {
+      const errors = {
+        matchEvents: matchEventsResult.status === 'rejected' ? matchEventsResult.reason?.message : null,
+        scheduledBetSms: scheduledBetSmsResult.status === 'rejected' ? scheduledBetSmsResult.reason?.message : null,
+      };
+      console.error('❌ [CRON] Match/SMS tick errors:', errors);
+      return res.status(500).json({ success: false, errors });
     }
 
-    console.log(`✅ [CRON] Match events tick completed: ${result.processedGames} games, ${result.dueEvents} due events`);
-    res.json(result);
+    const matchEvents = matchEventsResult.value;
+    const scheduledBetSms = scheduledBetSmsResult.value;
+    if (!matchEvents.success || !scheduledBetSms.success) {
+      return res.status(500).json({ ...matchEvents, success: false, scheduledBetSms });
+    }
+
+    console.log(
+      `✅ [CRON] Tick completed: ${matchEvents.processedGames} games, ` +
+      `${matchEvents.dueEvents} match events, ${scheduledBetSms.processed} scheduled bet SMS`,
+    );
+    res.json({ ...matchEvents, scheduledBetSms });
   } catch (error) {
     console.error('❌ [CRON] match-events-tick error:', error.message);
     res.status(500).json({ success: false, error: error.message });

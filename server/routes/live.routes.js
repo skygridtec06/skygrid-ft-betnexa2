@@ -355,13 +355,17 @@ router.get('/sync', async (req, res) => {
     // the API-Football cleanup loop.
     const { data: allGames, error: dbError } = await supabase
       .from('games')
-      .select('id, game_id, status, time, kickoff_start_time, game_paused, kickoff_paused_at');
+      .select('id, game_id, is_admin_added, status, time, kickoff_start_time, game_paused, kickoff_paused_at');
 
     if (dbError) {
       return res.status(500).json({ success: false, message: dbError.message });
     }
 
-    const dbGames = (allGames || []).filter((g) => isAutoManagedApiGameId(g.game_id) && ['live', 'upcoming'].includes(g.status));
+    const dbGames = (allGames || []).filter((g) => (
+      !g.is_admin_added &&
+      isAutoManagedApiGameId(g.game_id) &&
+      ['live', 'upcoming'].includes(g.status)
+    ));
 
     const overdueDates = Array.from(new Set(
       (dbGames || [])
@@ -599,6 +603,8 @@ router.get('/sync', async (req, res) => {
     // Step 4: mark any upcoming games that are now live in the API
     for (const [fixtureIdStr, liveFixture] of Object.entries(liveMap)) {
       const gameId = `af-${fixtureIdStr}`;
+      const manualGame = (allGames || []).some((game) => game.game_id === gameId && game.is_admin_added);
+      if (manualGame) continue;
       const alreadyProcessed = dbGames?.some((g) => g.game_id === gameId);
       if (alreadyProcessed) continue;
 

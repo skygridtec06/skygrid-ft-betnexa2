@@ -27,6 +27,10 @@ const {
   settleBetsForGame,
   sendWonSmsWithFallback,
 } = require('../services/gameSettlementService');
+const {
+  BetSmsServiceError,
+  sendBetDetailsSms,
+} = require('../services/betSmsService');
 
 const router = express.Router();
 
@@ -5884,61 +5888,67 @@ router.get('/bets/credited', checkAdmin, async (req, res) => {
   }
 });
 
-// GET SMS-triggered bet IDs (persistent across admin devices)
+// GET SMS-triggered bet IDs and pending schedules for synchronization across admin devices
 router.get('/bets/sms-triggered', checkAdmin, async (req, res) => {
   try {
-    const { data, error } = await supabase
-      .from('admin_logs')
-      .select('target_id')
-      .eq('action', 'send_bet_sms')
-      .eq('target_type', 'bet');
+    const [{ data: logs, error: logsError }, { data: scheduledBetSms, error: schedulesError }] = await Promise.all([
+      supabase
+        .from('admin_logs')
+        .select('target_id')
+        .eq('action', 'send_bet_sms')
+        .eq('target_type', 'bet'),
+      supabase
+        .from('scheduled_bet_sms')
+        .select('id, bet_id, scheduled_at, status')
+        .in('status', ['pending', 'processing'])
+        .order('scheduled_at', { ascending: true }),
+    ]);
 
-    if (error) {
-      return res.status(500).json({ success: false, error: error.message });
+    if (logsError || schedulesError) {
+      return res.status(500).json({
+        success: false,
+        error: logsError?.message || schedulesError?.message,
+      });
     }
 
-    const smsTriggeredBetIds = [...new Set((data || []).map((row) => row.target_id).filter(Boolean))];
-    res.json({ success: true, smsTriggeredBetIds });
+    const smsTriggeredBetIds = [...new Set((logs || []).map((row) => row.target_id).filter(Boolean))];
+    return res.json({
+      success: true,
+      smsTriggeredBetIds,
+      scheduledBetSms: scheduledBetSms || [],
+      serverNow: new Date().toISOString(),
+    });
   } catch (err) {
-    res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 📩 POST: Send a bet-details SMS for a specific bet
-router.post('/bets/:betId/send-sms', checkAdmin, async (req, res) => {
+router.post('/bets/:betId/schedule-sms', checkAdmin, async (req, res) => {
   try {
     const { betId } = req.params;
+    const scheduledAtMs = Date.parse(req.body.scheduledAt || '');
+    const minimumScheduleTime = Date.now() + 30_000;
 
-    if (!betId) {
-      return res.status(400).json({ success: false, error: 'betId is required' });
+    if (!Number.isFinite(scheduledAtMs) || scheduledAtMs < minimumScheduleTime) {
+      return res.status(400).json({
+        success: false,
+        error: 'Choose a valid future time at least 30 seconds from now.',
+      });
     }
 
     const { data: bet, error: betError } = await supabase
       .from('bets')
-      .select('id, bet_id, user_id, stake, potential_win, total_odds, status, created_at')
+      .select('id, status')
       .eq('id', betId)
-      .single();
-
+      .maybeSingle();
     if (betError || !bet) {
       return res.status(404).json({ success: false, error: 'Bet not found' });
     }
-
-    const { data: selections, error: selectionsError } = await supabase
-      .from('bet_selections')
-      .select('home_team, away_team, market_type, market_key, odds')
-      .eq('bet_id', bet.id)
-      .order('created_at', { ascending: true });
-
-    if (selectionsError) {
-      return res.status(500).json({ success: false, error: 'Failed to load bet selections', details: selectionsError.message });
+    if (!['open', 'pending'].includes(String(bet.status || '').toLowerCase())) {
+      return res.status(409).json({ success: false, error: 'Only open bets can have an SMS scheduled.' });
     }
 
-    const betRef = bet.bet_id || bet.id;
-    const previousStatus = String(bet.status || 'Open');
-    const currentStatus = 'Won';
-    const payoutAmount = Number(bet.potential_win || 0);
-
-    const { data: priorTrigger } = await supabase
+    const { data: priorTrigger, error: triggerError } = await supabase
       .from('admin_logs')
       .select('id')
       .eq('action', 'send_bet_sms')
@@ -5946,204 +5956,112 @@ router.post('/bets/:betId/send-sms', checkAdmin, async (req, res) => {
       .eq('target_id', bet.id)
       .limit(1)
       .maybeSingle();
-
-    const alreadyTriggered = !!priorTrigger;
-
-    let phoneNumber = null;
-    let username = 'Customer';
-    let updatedBalance = null;
-    let updatedWinningsBalance = null;
-    let creditApplied = false;
-
-    if (bet.user_id) {
-      const { data: userRow } = await supabase
-        .from('users')
-        .select('phone_number, username, account_balance')
-        .eq('id', bet.user_id)
-        .maybeSingle();
-      phoneNumber = userRow?.phone_number || null;
-      username = userRow?.username || username;
-      if (updatedBalance === null && userRow?.account_balance !== undefined && userRow?.account_balance !== null) {
-        updatedBalance = Number(userRow.account_balance || 0);
-      }
+    if (triggerError) {
+      return res.status(500).json({ success: false, error: triggerError.message });
+    }
+    if (priorTrigger) {
+      return res.status(409).json({ success: false, error: 'The SMS has already been triggered for this bet.' });
     }
 
-    if (!phoneNumber && bet.user_id) {
-      const { data: txWithPhone } = await supabase
-        .from('transactions')
-        .select('phone_number')
-        .eq('user_id', bet.user_id)
-        .not('phone_number', 'is', null)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      phoneNumber = txWithPhone?.phone_number || null;
+    const { data: existingSchedule, error: existingError } = await supabase
+      .from('scheduled_bet_sms')
+      .select('id, status')
+      .eq('bet_id', bet.id)
+      .in('status', ['pending', 'processing'])
+      .limit(1)
+      .maybeSingle();
+    if (existingError) {
+      return res.status(500).json({ success: false, error: existingError.message });
+    }
+    if (existingSchedule?.status === 'processing') {
+      return res.status(409).json({ success: false, error: 'This scheduled SMS is already being processed.' });
     }
 
-    if (!alreadyTriggered && bet.user_id && payoutAmount > 0) {
-      let { data: userForCredit, error: userCreditErr } = await supabase
-        .from('users')
-        .select('account_balance, winnings_balance, total_winnings')
-        .eq('id', bet.user_id)
+    const schedulePayload = {
+      scheduled_at: new Date(scheduledAtMs).toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    let scheduledSms;
+    let scheduleError;
+
+    if (existingSchedule) {
+      const updateResult = await supabase
+        .from('scheduled_bet_sms')
+        .update(schedulePayload)
+        .eq('id', existingSchedule.id)
+        .eq('status', 'pending')
+        .select('id, bet_id, scheduled_at, status')
+        .maybeSingle();
+      scheduledSms = updateResult.data;
+      scheduleError = updateResult.error;
+    } else {
+      const insertResult = await supabase
+        .from('scheduled_bet_sms')
+        .insert([{
+          bet_id: bet.id,
+          ...schedulePayload,
+          status: 'pending',
+          created_by: req.user?.id || req.user?.phone || null,
+        }])
+        .select('id, bet_id, scheduled_at, status')
         .single();
-
-      if (userCreditErr && `${userCreditErr.message || ''}`.includes('winnings_balance')) {
-        const fallbackUserResult = await supabase
-          .from('users')
-          .select('account_balance, total_winnings')
-          .eq('id', bet.user_id)
-          .single();
-        userForCredit = fallbackUserResult.data;
-        userCreditErr = fallbackUserResult.error;
-      }
-
-      if (userCreditErr || !userForCredit) {
-        return res.status(500).json({ success: false, error: 'Failed to fetch user for payout', details: userCreditErr?.message });
-      }
-
-      const currentBalance = Number(userForCredit.account_balance || 0);
-      const nextBalance = currentBalance + payoutAmount;
-      const currentWinnings = Number(userForCredit.winnings_balance ?? userForCredit.total_winnings ?? 0) || 0;
-      const nextWinningsBalance = currentWinnings + payoutAmount;
-      const totalWinnings = Number(userForCredit.total_winnings || 0) + payoutAmount;
-
-      const userBalanceUpdate = {
-        account_balance: nextBalance,
-        winnings_balance: nextWinningsBalance,
-        total_winnings: totalWinnings,
-        updated_at: new Date().toISOString(),
-      };
-
-      let { error: balanceError } = await supabase
-        .from('users')
-        .update(userBalanceUpdate)
-        .eq('id', bet.user_id);
-
-      if (balanceError && `${balanceError.message || ''}`.includes('winnings_balance')) {
-        const fallbackUpdate = { ...userBalanceUpdate };
-        delete fallbackUpdate.winnings_balance;
-        const fallbackResult = await supabase
-          .from('users')
-          .update(fallbackUpdate)
-          .eq('id', bet.user_id);
-        balanceError = fallbackResult.error;
-      }
-
-      if (balanceError) {
-        return res.status(500).json({ success: false, error: 'Failed to apply payout', details: balanceError.message });
-      }
-
-      const betSettlementUpdate = {
-        status: currentStatus,
-        amount_won: payoutAmount,
-        settled_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      let { error: betUpdateError } = await supabase
-        .from('bets')
-        .update(betSettlementUpdate)
-        .eq('id', bet.id);
-
-      if (betUpdateError && `${betUpdateError.message || ''}`.includes('amount_won')) {
-        const fallbackSettlementUpdate = { ...betSettlementUpdate };
-        delete fallbackSettlementUpdate.amount_won;
-        const fallbackResult = await supabase
-          .from('bets')
-          .update(fallbackSettlementUpdate)
-          .eq('id', bet.id);
-        betUpdateError = fallbackResult.error;
-      }
-
-      if (betUpdateError) {
-        return res.status(500).json({ success: false, error: 'Failed to update bet status', details: betUpdateError.message });
-      }
-
-      try {
-        await supabase.from('balance_history').insert([{
-          user_id: bet.user_id,
-          balance_before: currentBalance,
-          balance_after: nextBalance,
-          change: payoutAmount,
-          reason: `Admin SMS trigger payout: bet ${betRef}`,
-          created_by: req.user?.phone || 'admin',
-          created_at: new Date().toISOString(),
-        }]);
-      } catch (_) {}
-
-      creditApplied = true;
-      updatedBalance = nextBalance;
-      updatedWinningsBalance = nextWinningsBalance;
+      scheduledSms = insertResult.data;
+      scheduleError = insertResult.error;
     }
 
-    if (previousStatus !== currentStatus) {
-      const statusOnlyUpdate = {
-        status: currentStatus,
-        settled_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
-
-      let { error: statusUpdateError } = await supabase
-        .from('bets')
-        .update(statusOnlyUpdate)
-        .eq('id', bet.id);
-
-      if (statusUpdateError) {
-        return res.status(500).json({ success: false, error: 'Failed to reconcile bet status', details: statusUpdateError.message });
-      }
+    if (scheduleError || !scheduledSms) {
+      return res.status(scheduleError?.code === '23505' ? 409 : 500).json({
+        success: false,
+        error: scheduleError?.message || 'Could not save this scheduled SMS.',
+      });
     }
 
-    const stake = Number(bet.stake || 0);
-    const potentialWin = payoutAmount;
-    const totalOdds = Number(bet.total_odds || 0);
+    return res.json({ success: true, scheduledSms });
+  } catch (error) {
+    console.error('Schedule bet SMS error:', error);
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
 
-    const payoutText = Number.isInteger(potentialWin) ? String(potentialWin) : potentialWin.toFixed(2);
-    const balanceText = updatedBalance !== null
-      ? (Number.isInteger(Number(updatedBalance)) ? String(Number(updatedBalance)) : Number(updatedBalance).toFixed(2))
-      : '0';
-    const smsMessage = `Congratulations ${username}! You WON KSH${payoutText} on BETNEXA from your bet ID:${betRef}. Your new balance is KSH${balanceText}, Login at https://betnexa.co.ke to view your account`;
+router.post('/bets/:betId/schedule-sms/cancel', checkAdmin, async (req, res) => {
+  try {
+    const { data: cancelledSchedule, error } = await supabase
+      .from('scheduled_bet_sms')
+      .update({ status: 'cancelled', updated_at: new Date().toISOString() })
+      .eq('bet_id', req.params.betId)
+      .eq('status', 'pending')
+      .select('id, bet_id')
+      .maybeSingle();
 
-    let sent = false;
-    if (phoneNumber) {
-      sent = await sendSms(phoneNumber, smsMessage);
+    if (error) {
+      return res.status(500).json({ success: false, error: error.message });
     }
-
-    if (!alreadyTriggered) {
-      try {
-        await supabase.from('admin_logs').insert([{
-          admin_id: req.user?.id && req.user.id !== 'unknown' ? req.user.id : null,
-          action: 'send_bet_sms',
-          target_type: 'bet',
-          target_id: bet.id,
-          changes: {
-            previous_status: previousStatus,
-            current_status: currentStatus,
-            payout_amount: payoutAmount,
-            sms_sent: sent,
-            phone_number: phoneNumber || null,
-          },
-          description: `Manual bet SMS trigger for bet ${betRef}`,
-          created_at: new Date().toISOString(),
-        }]);
-      } catch (_) {}
+    if (!cancelledSchedule) {
+      return res.status(409).json({ success: false, error: 'No pending scheduled SMS can be cancelled.' });
     }
+    return res.json({ success: true, cancelledSchedule });
+  } catch (error) {
+    return res.status(500).json({ success: false, error: error.message });
+  }
+});
 
-    return res.json({
-      success: true,
-      alreadyTriggered,
-      creditApplied,
-      phoneNumber,
-      betId: betRef,
-      betStatus: currentStatus,
-      smsSent: sent,
-      updatedBalance,
-      updatedWinningsBalance,
-      draftedMessage: smsMessage,
-      sent,
+// Send a bet-details SMS and apply the existing payout/balance update.
+router.post('/bets/:betId/send-sms', checkAdmin, async (req, res) => {
+  try {
+    const result = await sendBetDetailsSms({
+      betId: req.params.betId,
+      adminId: req.user?.id,
+      adminPhone: req.user?.phone,
     });
+    return res.json(result);
   } catch (error) {
     console.error('Send bet SMS error:', error);
-    return res.status(500).json({ success: false, error: error.message });
+    const statusCode = error instanceof BetSmsServiceError ? error.statusCode : 500;
+    return res.status(statusCode).json({
+      success: false,
+      error: error.message,
+      ...(error.details ? { details: error.details } : {}),
+    });
   }
 });
 
