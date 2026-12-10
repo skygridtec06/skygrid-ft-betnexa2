@@ -4,9 +4,17 @@
  */
 
 const supabase = require('./database');
+const { settleBetsForGame } = require('./gameSettlementService');
+
+const VALID_EVENT_TYPES = new Set(['kickoff', 'halftime', 'resume', 'score_update', 'end']);
 
 function nowIso() {
   return new Date().toISOString();
+}
+
+function timestampAsUtc(value) {
+  const timestamp = String(value || '');
+  return /(?:Z|[+-]\d{2}:?\d{2})$/i.test(timestamp) ? timestamp : `${timestamp}Z`;
 }
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -42,6 +50,33 @@ async function createMatchEvents(gameId, events) {
       return { success: true, eventsCreated: 0 };
     }
 
+    for (const event of events) {
+      if (!VALID_EVENT_TYPES.has(event?.eventType)) {
+        return { success: false, error: `Invalid event type: ${event?.eventType || 'missing'}` };
+      }
+
+      const scheduledTime = new Date(event.scheduledAt);
+      if (!event.scheduledAt || Number.isNaN(scheduledTime.getTime())) {
+        return { success: false, error: 'Each event requires a valid scheduledAt timestamp' };
+      }
+      if (scheduledTime.getTime() < Date.now() + 30000) {
+        return { success: false, error: 'Each event must be scheduled at least 30 seconds in the future' };
+      }
+
+      if (event.eventType === 'score_update') {
+        const { homeScore, awayScore } = event.eventData || {};
+        if (
+          !Number.isInteger(homeScore) || homeScore < 0 ||
+          !Number.isInteger(awayScore) || awayScore < 0
+        ) {
+          return {
+            success: false,
+            error: 'Score updates require non-negative integer homeScore and awayScore values',
+          };
+        }
+      }
+    }
+
     // Resolve TEXT game_id to UUID if needed
     const gameUuid = await resolveGameUuid(gameId);
     if (!gameUuid) {
@@ -53,7 +88,7 @@ async function createMatchEvents(gameId, events) {
     const eventRecords = events.map((evt) => ({
       game_id: gameUuid,
       event_type: evt.eventType,
-      scheduled_at: evt.scheduledAt,
+      scheduled_at: new Date(evt.scheduledAt).toISOString(),
       event_data: evt.eventData || null,
       is_active: true,
       created_at: nowIso(),
@@ -102,10 +137,6 @@ async function getPendingEvents(gameId) {
       return [];
     }
 
-    if (game.status === 'finished') {
-      return [];
-    }
-
     // Get all pending events for this game
     const { data: events, error: eventsError } = await supabase
       .from('match_events')
@@ -129,8 +160,12 @@ async function getPendingEvents(gameId) {
     const pendingEvents = [];
 
     for (const event of events) {
-      const scheduledMs = new Date(event.scheduled_at).getTime();
-      const canRunBeforeKickoff = event.event_type === 'kickoff';
+      const scheduledMs = new Date(timestampAsUtc(event.scheduled_at)).getTime();
+      const canRunBeforeKickoff = event.event_type === 'kickoff' ||
+        (game.status === 'finished' && event.event_type === 'end');
+      if (game.status === 'finished' && event.event_type !== 'end') {
+        continue;
+      }
       if (!game.is_kickoff_started && !canRunBeforeKickoff) {
         continue;
       }
@@ -153,7 +188,29 @@ async function getPendingEvents(gameId) {
  * @param {string} gameId - UUID of the game
  */
 async function executeEvent(event, gameId) {
+  const claimedAt = nowIso();
+  let claimed = false;
+
   try {
+    const staleClaimBefore = new Date(Date.now() - 10 * 60 * 1000).toISOString();
+    const { data: claim, error: claimError } = await supabase
+      .from('match_events')
+      .update({ execution_started_at: claimedAt, updated_at: claimedAt })
+      .eq('id', event.id)
+      .eq('is_active', true)
+      .is('executed_at', null)
+      .or(`execution_started_at.is.null,execution_started_at.lt.${staleClaimBefore}`)
+      .select('id')
+      .maybeSingle();
+
+    if (claimError) {
+      throw new Error(`Could not claim event: ${claimError.message}`);
+    }
+    if (!claim) {
+      return { success: false, skipped: true };
+    }
+    claimed = true;
+
     console.log(`⚡ Executing event: ${event.event_type} for game ${gameId}`);
 
     // Get current game state
@@ -164,12 +221,10 @@ async function executeEvent(event, gameId) {
       .single();
 
     if (gameError || !game) {
-      console.error(`❌ Game not found for event execution: ${gameId}`);
-      return { success: false, error: 'Game not found' };
+      throw new Error(`Game not found for event execution: ${gameId}`);
     }
 
     let updatePayload = { updated_at: nowIso() };
-    let result = { success: true };
 
     switch (event.event_type) {
       case 'kickoff':
@@ -187,23 +242,22 @@ async function executeEvent(event, gameId) {
 
       case 'halftime':
         console.log('⏱️  Executing HALFTIME event');
+        const halftimeAt = new Date();
         updatePayload.is_halftime = true;
         updatePayload.game_paused = true;
-        updatePayload.kickoff_paused_at = nowIso();
-        if (!game.minute || game.minute < 45) {
-          updatePayload.minute = 45;
-        }
+        updatePayload.kickoff_paused_at = halftimeAt.toISOString();
+        updatePayload.kickoff_start_time = new Date(halftimeAt.getTime() - 45 * 60 * 1000).toISOString();
+        updatePayload.minute = 45;
         break;
 
       case 'resume':
         console.log('▶️  Executing RESUME event (2nd half)');
+        const resumedAt = new Date();
         updatePayload.is_halftime = false;
         updatePayload.game_paused = false;
         updatePayload.kickoff_paused_at = null;
         // Calculate new kickoff_start_time so timer shows 45+ minutes
-        const now = new Date();
-        const secondsIntoSecondHalf = 45 * 60;
-        const newKickoffTime = new Date(now.getTime() - secondsIntoSecondHalf * 1000);
+        const newKickoffTime = new Date(resumedAt.getTime() - 45 * 60 * 1000);
         updatePayload.kickoff_start_time = newKickoffTime.toISOString();
         updatePayload.minute = 45;
         break;
@@ -211,10 +265,9 @@ async function executeEvent(event, gameId) {
       case 'score_update':
         console.log('⚽ Executing SCORE UPDATE event');
         if (event.event_data) {
-          const { homeScore, awayScore, minute } = event.event_data;
+          const { homeScore, awayScore } = event.event_data;
           if (homeScore !== undefined) updatePayload.home_score = homeScore;
           if (awayScore !== undefined) updatePayload.away_score = awayScore;
-          if (minute !== undefined) updatePayload.minute = minute;
         }
         break;
 
@@ -226,8 +279,7 @@ async function executeEvent(event, gameId) {
         break;
 
       default:
-        console.warn(`⚠️ Unknown event type: ${event.event_type}`);
-        return { success: false, error: `Unknown event type: ${event.event_type}` };
+        throw new Error(`Unknown event type: ${event.event_type}`);
     }
 
     // Apply the update
@@ -239,32 +291,48 @@ async function executeEvent(event, gameId) {
       .single();
 
     if (updateError) {
-      console.error(`❌ Error updating game for event: ${updateError.message}`);
-      return { success: false, error: updateError.message };
+      throw new Error(`Error updating game for event: ${updateError.message}`);
     }
 
-    console.log(`✅ Event ${event.event_type} executed successfully`);
-
-    // Mark event as executed
-    const { error: markError } = await supabase
-      .from('match_events')
-      .update({ executed_at: nowIso() })
-      .eq('id', event.id);
-
-    if (markError) {
-      console.warn(`⚠️ Failed to mark event as executed: ${markError.message}`);
-    }
-
-    // If this is a score update or end event, trigger bet settlement
+    let settledBets = false;
     if (event.event_type === 'score_update' || event.event_type === 'end') {
       console.log(`📊 Triggering bet settlement for game ${gameId}`);
-      result.settledBets = true; // Flag for caller to trigger settlement logic
+      settledBets = await settleBetsForGame(gameId, updatedGame);
+      if (!settledBets) {
+        throw new Error(`Bet settlement failed for game ${gameId}`);
+      }
     }
 
-    return { success: true, ...result };
+    const executedAt = nowIso();
+    const { data: markedEvent, error: markError } = await supabase
+      .from('match_events')
+      .update({ executed_at: executedAt, execution_started_at: null, updated_at: executedAt })
+      .eq('id', event.id)
+      .eq('execution_started_at', claimedAt)
+      .select('id')
+      .maybeSingle();
+
+    if (markError || !markedEvent) {
+      throw new Error(`Failed to mark event as executed: ${markError?.message || 'event lock was lost'}`);
+    }
+    claimed = false;
+
+    console.log(`✅ Event ${event.event_type} executed successfully`);
+    return { success: true, settledBets };
   } catch (err) {
     console.error(`❌ Exception in executeEvent: ${err.message}`);
     return { success: false, error: err.message };
+  } finally {
+    if (claimed) {
+      const { error } = await supabase
+        .from('match_events')
+        .update({ execution_started_at: null, updated_at: nowIso() })
+        .eq('id', event.id)
+        .eq('execution_started_at', claimedAt);
+      if (error) {
+        console.error(`❌ Failed to release event execution lock ${event.id}: ${error.message}`);
+      }
+    }
   }
 }
 
@@ -287,9 +355,11 @@ async function checkAndExecutePendingEvents(gameId) {
 
     for (const event of pendingEvents) {
       const result = await executeEvent(event, event.game_id || gameId);
-      if (result.success) {
+      if (result.success && !result.skipped) {
         executedCount++;
         results.push({ eventType: event.event_type, executed: true });
+      } else if (result.skipped) {
+        results.push({ eventType: event.event_type, executed: false, skipped: true });
       } else {
         results.push({ eventType: event.event_type, executed: false, error: result.error });
       }

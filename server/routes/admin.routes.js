@@ -22,7 +22,11 @@ const {
   registerAdminDarajaTestAttempt,
   ensureAdminDarajaTestFunding,
 } = require('../services/adminDarajaTestFundingService');
-const { sendSms, sendActivationSms, sendWithdrawalSms, sendBetWonSms, sendBanSms, sendDepositSms, sendAdminDepositNotification, sendUserBalanceUpdateSms, getSmsBalance } = require('../services/smsService.js');
+const { sendSms, sendActivationSms, sendWithdrawalSms, sendBanSms, sendDepositSms, sendAdminDepositNotification, sendUserBalanceUpdateSms, getSmsBalance } = require('../services/smsService.js');
+const {
+  settleBetsForGame,
+  sendWonSmsWithFallback,
+} = require('../services/gameSettlementService');
 
 const router = express.Router();
 
@@ -132,47 +136,6 @@ function findMatchingPaymentIndex(payments, candidate) {
   return payments.findIndex((payment) => getPaymentIdentityKeys(payment).some((key) => keys.has(key)));
 }
 
-async function sendWonSmsWithFallback({ userId, directPhone, betRef, amountWon }) {
-  try {
-    let smsPhone = directPhone || null;
-
-    if (!smsPhone && userId) {
-      const { data: userRow } = await supabase
-        .from('users')
-        .select('phone_number')
-        .eq('id', userId)
-        .maybeSingle();
-      smsPhone = userRow?.phone_number || null;
-    }
-
-    if (!smsPhone && userId) {
-      const { data: txWithPhone } = await supabase
-        .from('transactions')
-        .select('phone_number')
-        .eq('user_id', userId)
-        .not('phone_number', 'is', null)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      smsPhone = txWithPhone?.phone_number || null;
-    }
-
-    if (!smsPhone) {
-      console.warn(`⚠️ Won SMS skipped: no phone number found for user ${userId || 'unknown'}`);
-      return false;
-    }
-
-    const ok = await sendBetWonSms(smsPhone, betRef, Number(amountWon) || 0);
-    if (!ok) {
-      console.warn(`⚠️ Won SMS failed for ${smsPhone} bet ${betRef}`);
-    }
-    return ok;
-  } catch (error) {
-    console.warn('⚠️ Won SMS fallback error:', error.message);
-    return false;
-  }
-}
-
 function interpretDarajaTestStatus(result) {
   const resultCode = `${result?.resultCode ?? result?.ResultCode ?? ''}`;
   const resultDesc = `${result?.resultDesc || result?.ResultDesc || result?.ResponseDescription || ''}`;
@@ -202,73 +165,6 @@ function determineMarketType(key) {
   if (key.includes('doubleChance')) return 'DC';
   if (key.includes('htft')) return 'HT/FT';
   return '1X2';
-}
-
-// Helper function to evaluate a bet selection outcome based on game result
-function evaluateSelectionOutcome(selection, game) {
-  const { market_key, market_type } = selection;
-  const { home_score, away_score } = game;
-
-  // If scores are not set, outcome is pending
-  if (home_score === null || away_score === null) {
-    return 'pending';
-  }
-
-  const totalGoals = home_score + away_score;
-  const homeWin = home_score > away_score;
-  const awayWin = away_score > home_score;
-  const draw = home_score === away_score;
-
-  // Helper function to determine if both teams scored
-  const btts = home_score > 0 && away_score > 0;
-
-  switch (market_type) {
-    case '1X2':
-      // Standard Win/Draw/Loss
-      if (market_key === 'home' || market_key === '1') return homeWin ? 'won' : 'lost';
-      if (market_key === 'draw' || market_key === 'X') return draw ? 'won' : 'lost';
-      if (market_key === 'away' || market_key === '2') return awayWin ? 'won' : 'lost';
-      break;
-
-    case 'BTTS':
-      // Both Teams To Score
-      if (market_key === 'bttsYes') return btts ? 'won' : 'lost';
-      if (market_key === 'bttsNo') return !btts ? 'won' : 'lost';
-      break;
-
-    case 'O/U':
-      // Over/Under
-      if (market_key === 'over25') return totalGoals > 2.5 ? 'won' : 'lost';
-      if (market_key === 'under25') return totalGoals < 2.5 ? 'won' : 'lost';
-      if (market_key === 'over15') return totalGoals > 1.5 ? 'won' : 'lost';
-      if (market_key === 'under15') return totalGoals < 1.5 ? 'won' : 'lost';
-      if (market_key === 'over35') return totalGoals > 3.5 ? 'won' : 'lost';
-      if (market_key === 'under35') return totalGoals < 3.5 ? 'won' : 'lost';
-      break;
-
-    case 'DC':
-      // Double Chance
-      if (market_key === 'doubleChanceHomeOrDraw') return (homeWin || draw) ? 'won' : 'lost';
-      if (market_key === 'doubleChanceAwayOrDraw') return (awayWin || draw) ? 'won' : 'lost';
-      if (market_key === 'doubleChanceHomeOrAway') return (homeWin || awayWin) ? 'won' : 'lost';
-      break;
-
-    case 'CS':
-      // Correct Score (format: cs10, cs21, etc.)
-      const match = market_key.match(/^cs(\d)(\d)$/);
-      if (match) {
-        const expectedHome = parseInt(match[1]);
-        const expectedAway = parseInt(match[2]);
-        return (home_score === expectedHome && away_score === expectedAway) ? 'won' : 'lost';
-      }
-      break;
-
-    case 'HT/FT':
-      // Half Time / Full Time - would need halftime score, defaulting to pending for now
-      return 'pending';
-  }
-
-  return 'pending';
 }
 
 // Helper function to unsettle affected bets when a game is reverted from finished to live
@@ -411,216 +307,6 @@ async function unsettleBetsForGame(gameId) {
     console.log(`\n✅ Unsettlement complete for game ${gameId}`);
   } catch (error) {
     console.error('❌ Unsettlement error:', error.message);
-  }
-}
-
-// Helper function to settle affected bets after a game score update
-async function settleBetsForGame(gameId, game) {
-  try {
-    console.log(`\n🏆 [SETTLEMENT] Processing bets for game: ${gameId}`);
-
-    // Find all open bets with selections related to this game
-    const { data: selections, error: selectionsError } = await supabase
-      .from('bet_selections')
-      .select('*, bets!inner(id, user_id, stake, potential_win, status)')
-      .eq('game_id', gameId);
-
-    if (selectionsError) {
-      console.error('❌ Error fetching selections:', selectionsError.message);
-      return;
-    }
-
-    if (!selections || selections.length === 0) {
-      console.log('   ℹ️ No selections found for this game');
-      return;
-    }
-
-    console.log(`   Found ${selections.length} selections to evaluate`);
-
-    // Process each affected bet using all its selections (not only this game)
-    const affectedBetIds = [...new Set((selections || []).map((sel) => sel.bet_id))];
-
-    for (const betId of affectedBetIds) {
-      const { data: bet, error: betError } = await supabase
-        .from('bets')
-        .select('id, bet_id, user_id, stake, potential_win, status')
-        .eq('id', betId)
-        .single();
-
-      if (betError || !bet) {
-        console.warn(`   ⚠️ Bet not found while settling ${betId}:`, betError?.message);
-        continue;
-      }
-
-      if (bet.status !== 'Open') {
-        continue;
-      }
-
-      const { data: allSelections, error: allSelectionsError } = await supabase
-        .from('bet_selections')
-        .select('id, market_key, market_type, outcome, game_id, games:game_id(status, home_score, away_score)')
-        .eq('bet_id', betId);
-
-      if (allSelectionsError || !allSelections || allSelections.length === 0) {
-        console.warn(`   ⚠️ Could not fetch all selections for bet ${betId}:`, allSelectionsError?.message);
-        continue;
-      }
-
-      console.log(`\n   🎯 Processing bet ${betId.substring(0, 8)}... (${allSelections.length} selections)`);
-
-      let allGamesFinished = true;
-      let allWon = true;
-      let hasLost = false;
-      const updatesToApply = [];
-
-      for (const selection of allSelections) {
-        const selectionGame = selection.games;
-        const gameStatus = (selectionGame?.status || '').toLowerCase();
-        let evaluatedOutcome = 'pending';
-
-        if (gameStatus === 'finished') {
-          evaluatedOutcome = evaluateSelectionOutcome(selection, selectionGame);
-        } else {
-          allGamesFinished = false;
-        }
-
-        console.log(`      Selection ${selection.id.substring(0, 8)}... market:${selection.market_key} => ${evaluatedOutcome} (game:${gameStatus || 'unknown'})`);
-
-        if (selection.outcome !== evaluatedOutcome) {
-          updatesToApply.push({ id: selection.id, outcome: evaluatedOutcome });
-        }
-
-        if (evaluatedOutcome === 'lost') {
-          hasLost = true;
-          allWon = false;
-        } else if (evaluatedOutcome !== 'won') {
-          allWon = false;
-        }
-      }
-
-      for (const update of updatesToApply) {
-        const { error: updateError } = await supabase
-          .from('bet_selections')
-          .update({ outcome: update.outcome, updated_at: new Date().toISOString() })
-          .eq('id', update.id);
-
-        if (updateError) {
-          console.warn('   ⚠️ Error updating selection outcome:', updateError.message);
-        }
-      }
-
-      let newBetStatus = 'Open';
-      if (hasLost) {
-        newBetStatus = 'Lost';
-      } else if (allGamesFinished && allWon) {
-        newBetStatus = 'Won';
-      }
-
-      console.log(`      New bet status: ${newBetStatus} (allGamesFinished:${allGamesFinished}, allWon:${allWon}, hasLost:${hasLost})`);
-
-      if (newBetStatus !== 'Open' && newBetStatus !== bet.status) {
-        const amountWon = newBetStatus === 'Won' ? bet.potential_win : null;
-
-        const betSettlementUpdate = {
-          status: newBetStatus,
-          amount_won: amountWon,
-          settled_at: new Date().toISOString(),
-          updated_at: new Date().toISOString()
-        };
-
-        let { error: betUpdateError } = await supabase
-          .from('bets')
-          .update(betSettlementUpdate)
-          .eq('id', betId);
-
-        if (betUpdateError && `${betUpdateError.message || ''}`.includes('amount_won')) {
-          const fallbackSettlementUpdate = { ...betSettlementUpdate };
-          delete fallbackSettlementUpdate.amount_won;
-          const fallbackResult = await supabase
-            .from('bets')
-            .update(fallbackSettlementUpdate)
-            .eq('id', betId);
-          betUpdateError = fallbackResult.error;
-        }
-
-        if (betUpdateError) {
-          console.error('   ❌ Error updating bet status:', betUpdateError.message);
-          continue;
-        }
-
-        console.log(`      ✅ Bet status updated to ${newBetStatus}`);
-
-        if (newBetStatus === 'Won' && amountWon && bet.user_id) {
-          console.log(`      💰 Processing winnings: KSH ${amountWon}`);
-
-          let { data: user, error: userError } = await supabase
-            .from('users')
-            .select('winnings_balance, total_winnings, account_balance, phone_number')
-            .eq('id', bet.user_id)
-            .single();
-
-          if (userError && `${userError.message || ''}`.includes('winnings_balance')) {
-            const fallbackUserResult = await supabase
-              .from('users')
-              .select('total_winnings, account_balance, phone_number')
-              .eq('id', bet.user_id)
-              .single();
-            user = fallbackUserResult.data;
-            userError = fallbackUserResult.error;
-          }
-
-          if (!user || userError) {
-            console.error('   ❌ Error fetching user:', userError?.message);
-            continue;
-          }
-
-          const currentWinningsBalance = parseFloat(user.winnings_balance ?? user.total_winnings ?? 0) || 0;
-          const newWinningsBalance = currentWinningsBalance + parseFloat(amountWon);
-          const newWinnings = (parseFloat(user.total_winnings) || 0) + parseFloat(amountWon);
-          const newMainBalance = (parseFloat(user.account_balance) || 0) + parseFloat(amountWon);
-
-          const userBalanceUpdate = {
-            account_balance: newMainBalance,
-            winnings_balance: newWinningsBalance,
-            total_winnings: newWinnings,
-            updated_at: new Date().toISOString()
-          };
-
-          let { error: balanceError } = await supabase
-            .from('users')
-            .update(userBalanceUpdate)
-            .eq('id', bet.user_id);
-
-          if (balanceError && `${balanceError.message || ''}`.includes('winnings_balance')) {
-            const fallbackUpdate = { ...userBalanceUpdate };
-            delete fallbackUpdate.winnings_balance;
-            const fallbackResult = await supabase
-              .from('users')
-              .update(fallbackUpdate)
-              .eq('id', bet.user_id);
-            balanceError = fallbackResult.error;
-          }
-
-          if (balanceError) {
-            console.error('   ❌ Error updating user winnings:', balanceError.message);
-          } else {
-            console.log(`      ✅ User balances updated: account KSH ${newMainBalance}, winnings KSH ${newWinningsBalance} (+KSH ${amountWon})`);
-
-            const betRef = bet.bet_id || bet.id;
-            await sendWonSmsWithFallback({
-              userId: bet.user_id,
-              directPhone: user.phone_number,
-              betRef,
-              amountWon,
-            });
-          }
-        }
-      }
-    }
-
-    console.log(`\n✅ Settlement processing complete for game ${gameId}`);
-  } catch (error) {
-    console.error('❌ Settlement error:', error.message);
   }
 }
 
@@ -2132,7 +1818,10 @@ router.put('/games/:gameId/score', checkAdmin, async (req, res) => {
 
     // 🔥 NEW: Automatically settle bets related to this game
     console.log(`\n🔥 Triggering automatic bet settlement for game ${existingGame.id}`);
-    await settleBetsForGame(existingGame.id, game);
+    const settlementSucceeded = await settleBetsForGame(existingGame.id);
+    if (!settlementSucceeded) {
+      return res.status(500).json({ success: false, error: 'Game score updated, but bet settlement failed', game });
+    }
 
     res.json({ success: true, game });
   } catch (error) {
@@ -2361,11 +2050,14 @@ router.put('/games/:gameId/halftime', checkAdmin, async (req, res) => {
     }
 
     // Mark halftime and pause the game
+    const halftimeAt = new Date();
     const updates = {
       is_halftime: true,
       game_paused: true,
-      kickoff_paused_at: new Date().toISOString(),
-      updated_at: new Date().toISOString()
+      kickoff_paused_at: halftimeAt.toISOString(),
+      kickoff_start_time: new Date(halftimeAt.getTime() - 45 * 60 * 1000).toISOString(),
+      minute: 45,
+      updated_at: halftimeAt.toISOString()
     };
 
     const { data: game, error } = await supabase
@@ -2515,7 +2207,10 @@ router.put('/games/:gameId/end', checkAdmin, async (req, res) => {
     // Automatically settle bets affected by this game once it is ended.
     // This handles status updates, user balance credits for wins, and won SMS sends.
     console.log(`🔥 Triggering automatic bet settlement for ended game ${existingGame.id}`);
-    await settleBetsForGame(existingGame.id, game);
+    const settlementSucceeded = await settleBetsForGame(existingGame.id);
+    if (!settlementSucceeded) {
+      return res.status(500).json({ success: false, error: 'Game ended, but bet settlement failed', game });
+    }
 
     console.log(`✅ Game ended: ${gameId}`);
     res.json({ success: true, game });
@@ -6581,6 +6276,7 @@ router.get('/match-events/:gameId', checkAdmin, async (req, res) => {
       totalEvents: result.events.length,
       executedEvents: result.events.filter((e) => e.executed_at).length,
       pendingEvents: result.events.filter((e) => !e.executed_at && e.is_active).length,
+      serverNow: new Date().toISOString(),
     });
   } catch (error) {
     console.error('❌ Error fetching match events:', error.message);

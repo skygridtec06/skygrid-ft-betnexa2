@@ -1,18 +1,26 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Plus, Trash2, Edit2, Save, X, Clock, CheckCircle, AlertCircle, Zap } from "lucide-react";
-import { formatTimeInEAT } from "@/lib/timezoneFormatter";
+import { formatDateInEAT, formatTimeInEAT } from "@/lib/timezoneFormatter";
+import {
+  buildUtcIsoFromEatDateTime,
+  estimateMatchEventClockAnchor,
+  formatMatchEventCountdown,
+  getMatchEventClockNow,
+  type MatchEventClockAnchor,
+  normalizeMatchEventTimestamp,
+} from "@/lib/matchEventTime";
 
 interface MatchEvent {
   id: string;
   event_type: "kickoff" | "halftime" | "resume" | "score_update" | "end";
   scheduled_at: string;
   executed_at: string | null;
-  event_data: Record<string, any> | null;
+  event_data: { homeScore?: number; awayScore?: number } | null;
   is_active: boolean;
 }
 
@@ -27,78 +35,30 @@ interface MatchEventEditorProps {
 export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, adminPhone }: MatchEventEditorProps) {
   const EAT_OFFSET_MS = 3 * 60 * 60 * 1000;
 
-  const toEATDate = (isoOrDate: string | Date) => {
-    const base = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
-    return new Date(base.getTime() + EAT_OFFSET_MS);
-  };
-
-  const getEatDateParts = (isoOrDate: string | Date) => {
-    const eatDate = toEATDate(isoOrDate);
-    return {
-      year: eatDate.getUTCFullYear(),
-      month: eatDate.getUTCMonth() + 1,
-      day: eatDate.getUTCDate(),
-      hour: eatDate.getUTCHours(),
-      minute: eatDate.getUTCMinutes(),
-    };
-  };
-
-  const pad2 = (value: number) => String(value).padStart(2, "0");
-
-  const getEatTimeFromIso = (isoOrDate: string | Date) => {
-    const parts = getEatDateParts(isoOrDate);
-    return `${pad2(parts.hour)}:${pad2(parts.minute)}`;
-  };
-
-  const getEatDateLabelFromIso = (isoOrDate: string | Date) => {
-    const parts = getEatDateParts(isoOrDate);
-    return `${parts.year}-${pad2(parts.month)}-${pad2(parts.day)}`;
-  };
-
-  const getDefaultEatDateTime = (offsetMinutes = 0) => {
-    const kickoff = new Date(kickoffTime);
-    if (isNaN(kickoff.getTime())) {
-      const now = new Date();
-      const eatNow = new Date(now.getTime() + EAT_OFFSET_MS + offsetMinutes * 60 * 1000);
-      return {
-        date: `${eatNow.getUTCFullYear()}-${String(eatNow.getUTCMonth() + 1).padStart(2, '0')}-${String(eatNow.getUTCDate()).padStart(2, '0')}`,
-        time: `${String(eatNow.getUTCHours()).padStart(2, '0')}:${String(eatNow.getUTCMinutes()).padStart(2, '0')}`,
-      };
-    }
-
-    const eatKickoff = new Date(kickoff.getTime() + EAT_OFFSET_MS + offsetMinutes * 60 * 1000);
-    return {
-      date: `${eatKickoff.getUTCFullYear()}-${String(eatKickoff.getUTCMonth() + 1).padStart(2, '0')}-${String(eatKickoff.getUTCDate()).padStart(2, '0')}`,
-      time: `${String(eatKickoff.getUTCHours()).padStart(2, '0')}:${String(eatKickoff.getUTCMinutes()).padStart(2, '0')}`,
-    };
-  };
-
-  const getDefaultEventTime = () => getDefaultEatDateTime(46).time;
-
-  const buildUtcIsoFromEatDateTime = (eatDate: string, eatTime: string) => {
-    const [year, month, day] = eatDate.split('-').map(Number);
-    const [hourStr, minuteStr] = eatTime.split(':');
-    const eatHour = Number(hourStr);
-    const eatMinute = Number(minuteStr);
-
-    const utcMs = Date.UTC(year, month - 1, day, eatHour - 3, eatMinute, 0, 0);
-    return new Date(utcMs).toISOString();
-  };
-
   const getDefaultFormValues = () => {
-    const kickoffDateTime = getDefaultEatDateTime(0);
+    const kickoff = new Date(normalizeMatchEventTimestamp(kickoffTime));
+    const referenceTime = Number.isNaN(kickoff.getTime()) || kickoff.getTime() <= Date.now() + 30000
+      ? new Date(Date.now() + 5 * 60 * 1000)
+      : kickoff;
+    const eatDateTime = new Date(referenceTime.getTime() + EAT_OFFSET_MS);
+    const eventDate = `${eatDateTime.getUTCFullYear()}-${String(eatDateTime.getUTCMonth() + 1).padStart(2, "0")}-${String(eatDateTime.getUTCDate()).padStart(2, "0")}`;
+    const eventTime = `${String(eatDateTime.getUTCHours()).padStart(2, "0")}:${String(eatDateTime.getUTCMinutes()).padStart(2, "0")}:${String(eatDateTime.getUTCSeconds()).padStart(2, "0")}`;
     return {
       eventType: 'score_update' as MatchEvent['event_type'],
-      minute: 45,
       homeScore: 0,
       awayScore: 0,
-      eventDate: kickoffDateTime.date,
-      eventTime: kickoffDateTime.time,
+      eventDate,
+      eventTime,
     };
   };
 
   const [events, setEvents] = useState<MatchEvent[]>([]);
   const [loading, setLoading] = useState(true);
+  const [nowMs, setNowMs] = useState(Date.now());
+  const serverClockRef = useRef<MatchEventClockAnchor>({
+    serverTimeMs: Date.now(),
+    monotonicTimeMs: performance.now(),
+  });
   const [submitting, setSubmitting] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [executionMessage, setExecutionMessage] = useState<string | null>(null);
@@ -108,6 +68,7 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
   const [formData, setFormData] = useState({
     ...getDefaultFormValues(),
   });
+  const loadEventsRef = useRef<(silent?: boolean) => Promise<void>>(async () => {});
 
   const pendingEvents = events.filter((event) => !event.executed_at && event.is_active);
   const previousEvents = events.filter((event) => !!event.executed_at);
@@ -115,16 +76,30 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
 
   // Load events on mount
   useEffect(() => {
-    const initialize = async () => {
-      console.log('🔄 [MatchEventEditor] Component mounted, adminPhone:', adminPhone ? adminPhone.substring(0, 5) + '...' : 'MISSING');
-      if (adminPhone) {
-        await executePendingEvents();
-      }
-      await loadEvents();
+    void loadEventsRef.current();
+  }, [gameId, adminPhone]);
+
+  useEffect(() => {
+    let countdownTimeout: number;
+    const updateCountdown = () => {
+      const currentServerTime = getMatchEventClockNow(serverClockRef.current, performance.now());
+      setNowMs(currentServerTime);
+      countdownTimeout = window.setTimeout(
+        updateCountdown,
+        Math.max(20, 1000 - (currentServerTime % 1000)),
+      );
     };
 
-    initialize();
-  }, [gameId, adminPhone]);
+    updateCountdown();
+    const refreshInterval = window.setInterval(() => {
+      void loadEventsRef.current(true);
+    }, 5000);
+
+    return () => {
+      window.clearTimeout(countdownTimeout);
+      window.clearInterval(refreshInterval);
+    };
+  }, []);
 
   // Admin phone is passed as prop from AdminPortal
   const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
@@ -132,6 +107,8 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
   const executePendingEvents = async () => {
     if (!adminPhone) return;
     try {
+      setErrorMessage(null);
+      setExecutionMessage(null);
       const response = await fetch(`${apiUrl}/api/admin/match-events/${gameId}/execute-pending?phone=${encodeURIComponent(adminPhone)}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -155,22 +132,24 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
     }
   };
 
-  const loadEvents = async () => {
+  const loadEvents = async (silent = false) => {
     try {
-      setLoading(true);
-      setErrorMessage(null);
-      setExecutionMessage(null);
+      if (!silent) {
+        setLoading(true);
+        setErrorMessage(null);
+        setExecutionMessage(null);
+      }
       
       if (!adminPhone) {
         console.error("❌ Admin phone not provided to MatchEventEditor");
         setErrorMessage("Admin phone is missing. Please ensure you're logged in as admin.");
-        setLoading(false);
+        if (!silent) setLoading(false);
         return;
       }
 
       const url = `${apiUrl}/api/admin/match-events/${gameId}?phone=${encodeURIComponent(adminPhone)}`;
       console.log("📋 Fetching events from:", url);
-      
+      const requestStartedAt = performance.now();
       const response = await fetch(url, {
         method: "GET",
         headers: { "Content-Type": "application/json" },
@@ -189,6 +168,16 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
 
       const data = await response.json();
       console.log("Events loaded:", data);
+      const responseReceivedAt = performance.now();
+      const serverClockAnchor = estimateMatchEventClockAnchor(
+        data.serverNow,
+        requestStartedAt,
+        responseReceivedAt,
+      );
+      if (serverClockAnchor) {
+        serverClockRef.current = serverClockAnchor;
+        setNowMs(serverClockAnchor.serverTimeMs);
+      }
 
       if (response.ok) {
         setEvents(data.events || []);
@@ -199,9 +188,10 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
       console.error("Error loading events:", error);
       setErrorMessage(`Error loading events: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   };
+  loadEventsRef.current = loadEvents;
 
   const handleAddEvent = async () => {
     try {
@@ -215,40 +205,22 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
         return;
       }
 
-      let eventUtcIso: string;
-
-      if (formData.eventType === "score_update") {
-        const kickoffMs = new Date(kickoffTime).getTime();
-        if (isNaN(kickoffMs)) {
-          setErrorMessage("Invalid kickoff time. Cannot schedule score update.");
-          setSubmitting(false);
-          return;
-        }
-        eventUtcIso = new Date(kickoffMs + formData.minute * 60 * 1000).toISOString();
-        console.log("🎯 Creating score_update event at minute", formData.minute, "→ UTC:", eventUtcIso);
-      } else {
-        if (!formData.eventDate || !formData.eventTime) {
-          setErrorMessage("Please select both event date and time in EAT.");
-          setSubmitting(false);
-          return;
-        }
-
-        if (!/^\d{4}-\d{2}-\d{2}$/.test(formData.eventDate) || !/^\d{2}:\d{2}$/.test(formData.eventTime)) {
-          setErrorMessage("Please use valid EAT date and time values.");
-          setSubmitting(false);
-          return;
-        }
-
-        eventUtcIso = buildUtcIsoFromEatDateTime(formData.eventDate, formData.eventTime);
-        console.log("🎯 Creating event:", {
-          eventType: formData.eventType,
-          eatDate: formData.eventDate,
-          eatTime: formData.eventTime,
-          utcIso: eventUtcIso,
-        });
+      if (!formData.eventDate || !formData.eventTime) {
+        setErrorMessage("Please select both event date and time in Africa/Nairobi (EAT).");
+        return;
       }
 
-      const eventData: any = {
+      const eventUtcIso = buildUtcIsoFromEatDateTime(formData.eventDate, formData.eventTime);
+      if (new Date(eventUtcIso).getTime() < nowMs + 30000) {
+        setErrorMessage("Choose an automation time at least 30 seconds in the future.");
+        return;
+      }
+
+      const eventData: {
+        eventType: MatchEvent['event_type'];
+        scheduledAt: string;
+        eventData: { homeScore: number; awayScore: number } | null;
+      } = {
         eventType: formData.eventType,
         scheduledAt: eventUtcIso,
         eventData: null,
@@ -256,7 +228,6 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
 
       if (formData.eventType === "score_update") {
         eventData.eventData = {
-          minute: formData.minute,
           homeScore: formData.homeScore,
           awayScore: formData.awayScore,
         };
@@ -275,20 +246,14 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
       if (response.ok) {
         await loadEvents();
         setShowAddDialog(false);
-        setFormData({
-          eventType: "score_update",
-          minute: 45,
-          homeScore: 0,
-          awayScore: 0,
-          eventTime: getDefaultEventTime(),
-        });
+        setFormData(getDefaultFormValues());
       } else {
         const data = await response.json().catch(() => ({}));
         setErrorMessage(data?.error || "Failed to add event");
       }
     } catch (error) {
       console.error("Error adding event:", error);
-      setErrorMessage("Network error while adding event");
+      setErrorMessage(error instanceof Error ? error.message : "Failed to add event");
     } finally {
       setSubmitting(false);
     }
@@ -350,7 +315,7 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
           </h3>
           <p className="text-xs text-muted-foreground">Showing manually added admin events for this match.</p>
           <p className="text-xs text-muted-foreground">
-            Times are entered in EAT and shown in EAT. The system stores timestamps in UTC internally for reliable execution.
+            Times use Africa/Nairobi (EAT, UTC+3). Timestamps are stored in UTC.
           </p>
         </div>
         <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -368,7 +333,7 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
             size="sm"
             onClick={async () => {
               await executePendingEvents();
-              await loadEvents();
+              await loadEvents(true);
             }}
           >
             Sync Events
@@ -462,16 +427,23 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
                         <div>
                           <p className="font-semibold">{getEventLabel(event.event_type)}</p>
                           <p className="text-xs text-muted-foreground">
-                            {formatTimeInEAT(event.scheduled_at)} EAT
+                            {formatDateInEAT(normalizeMatchEventTimestamp(event.scheduled_at))} EAT
                           </p>
+                          {!event.executed_at && event.is_active && (
+                            <p className="text-xs text-primary">
+                              {new Date(normalizeMatchEventTimestamp(event.scheduled_at)).getTime() > nowMs
+                                ? `Time remaining: ${formatMatchEventCountdown(new Date(normalizeMatchEventTimestamp(event.scheduled_at)).getTime() - nowMs)}`
+                                : "Due - waiting for automation worker"}
+                            </p>
+                          )}
                           {event.event_data && (
                             <p className="text-xs text-primary">
-                              Min {event.event_data.minute}: {event.event_data.homeScore}-{event.event_data.awayScore}
+                              Score {event.event_data.homeScore ?? 0}-{event.event_data.awayScore ?? 0}
                             </p>
                           )}
                           {event.executed_at && (
                             <p className="text-xs text-green-400">
-                              Completed at {formatTimeInEAT(event.executed_at)} EAT
+                              Completed at {formatTimeInEAT(normalizeMatchEventTimestamp(event.executed_at))} EAT
                             </p>
                           )}
                         </div>
@@ -535,49 +507,33 @@ export function MatchEventEditor({ gameId, gameName, kickoffTime, onClose, admin
               </select>
             </div>
 
-            {formData.eventType !== 'score_update' && (
-              <div className="grid gap-3 md:grid-cols-2">
-                <div>
-                  <label className="text-sm font-medium">Event Date (EAT)</label>
-                  <Input
-                    type="date"
-                    value={formData.eventDate}
-                    onChange={(e) => setFormData({ ...formData, eventDate: e.target.value })}
-                    className="mt-1 bg-background/50 border-primary/30"
-                  />
-                </div>
-                <div>
-                  <label className="text-sm font-medium">Event Time (EAT)</label>
-                  <Input
-                    type="time"
-                    value={formData.eventTime}
-                    onChange={(e) => setFormData({ ...formData, eventTime: e.target.value })}
-                    className="mt-1 bg-background/50 border-primary/30"
-                  />
-                </div>
-                <p className="md:col-span-2 text-xs text-muted-foreground">
-                  This event will trigger at {formData.eventTime || '--:--'} EAT on {formData.eventDate || 'the selected date'}.
-                </p>
+            <div className="grid gap-3 md:grid-cols-2">
+              <div>
+                <label className="text-sm font-medium">Event Date (Africa/Nairobi)</label>
+                <Input
+                  type="date"
+                  value={formData.eventDate}
+                  onChange={(e) => setFormData({ ...formData, eventDate: e.target.value })}
+                  className="mt-1 bg-background/50 border-primary/30"
+                />
               </div>
-            )}
+              <div>
+                <label className="text-sm font-medium">Event Time (EAT, UTC+3)</label>
+                <Input
+                  type="time"
+                  step="1"
+                  value={formData.eventTime}
+                  onChange={(e) => setFormData({ ...formData, eventTime: e.target.value })}
+                  className="mt-1 bg-background/50 border-primary/30"
+                />
+              </div>
+              <p className="md:col-span-2 text-xs text-muted-foreground">
+                Scheduled for {formData.eventDate || 'the selected date'} at {formData.eventTime || '--:--'} Africa/Nairobi time.
+              </p>
+            </div>
 
             {formData.eventType === 'score_update' && (
               <div className="space-y-3">
-                <div>
-                  <label className="text-sm font-medium">Match Minute</label>
-                  <Input
-                    type="number"
-                    min="1"
-                    max="120"
-                    value={formData.minute}
-                    onChange={(e) => setFormData({ ...formData, minute: parseInt(e.target.value) || 1 })}
-                    className="mt-1 bg-background/50 border-primary/30"
-                  />
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    Score update is scheduled for minute {formData.minute}.
-                  </p>
-                </div>
-
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="text-sm font-medium">Home Score</label>

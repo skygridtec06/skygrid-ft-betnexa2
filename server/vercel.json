@@ -17,6 +17,10 @@
     {
       "path": "/api/cron/remind-inactive",
       "schedule": "0 6 * * 1"
+    },
+    {
+      "path": "/api/cron/match-events-tick",
+      "schedule": "* * * * *"
     }
   ]
 }

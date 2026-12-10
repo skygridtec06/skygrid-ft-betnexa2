@@ -3198,9 +3198,12 @@ const AdminPortal = () => {
         </div>
 
         <Tabs value={adminTab} onValueChange={handleTabChange}>
-          <TabsList className="mb-6 grid w-full grid-cols-3 bg-secondary sm:grid-cols-5 lg:grid-cols-9">
+          <TabsList className="mb-6 grid w-full grid-cols-3 bg-secondary sm:grid-cols-5 lg:grid-cols-10">
             <TabsTrigger value="games" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
               <Trophy className="mr-1 h-4 w-4" /> Games
+            </TabsTrigger>
+            <TabsTrigger value="automations" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
+              <Clock className="mr-1 h-4 w-4" /> Automations
             </TabsTrigger>
             <TabsTrigger value="users" className="data-[state=active]:bg-primary data-[state=active]:text-primary-foreground">
               <Users className="mr-1 h-4 w-4" /> Users
@@ -4274,7 +4277,7 @@ const AdminPortal = () => {
                             name: `${game.homeTeam} vs ${game.awayTeam}`,
                             kickoffTime: game.time,
                           });
-                          setAdminTab("events");
+                          setAdminTab("automations");
                         }}
                         title="Configure automated match events"
                         className="border-primary/50 hover:bg-primary/10"
@@ -4529,7 +4532,7 @@ const AdminPortal = () => {
             </div>
           </TabsContent>
 
-          <TabsContent value="events" className="space-y-6">
+          <TabsContent value="automations" className="space-y-6">
             {selectedGameForEvents ? (
               <div className="space-y-4">
                 <Button
@@ -4550,10 +4553,13 @@ const AdminPortal = () => {
             ) : (
               <div className="space-y-4">
                 <h3 className="font-display text-sm font-bold uppercase tracking-wider text-foreground">
-                  Match Event Scheduler
+                  Game Automations
                 </h3>
                 <p className="text-sm text-muted-foreground">
-                  Select a game to configure automated match events for the fixture.
+                  Select a game to schedule its kickoff, score changes, halftime, second-half resume, or final whistle.
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Automatic execution requires the persistent Node worker (<code>npm run worker:match-events</code>); Vercel serverless functions cannot keep second-level timers running.
                 </p>
 
                 {games && games.length > 0 ? (
@@ -4562,8 +4568,7 @@ const AdminPortal = () => {
                       .filter((game) => {
                         const id = game.id || game.game_id || '';
                         return (
-                          !id.startsWith('af-') &&
-                          !id.startsWith('ab-') &&
+                          !isApiGameId(String(game.game_id || id)) &&
                           (game.status === 'upcoming' || game.status === 'live')
                         );
                       })

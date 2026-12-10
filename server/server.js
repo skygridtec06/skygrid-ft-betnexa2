@@ -20,7 +20,6 @@ const FetchApiFootballRoutes = require('./routes/fetch-api-football-games.js');
 const BetsRoutes = require('./routes/bets.routes.js');
 const LiveRoutes = require('./routes/live.routes.js');
 const CronRoutes = require('./routes/cron.routes.js');
-const { startMatchEventScheduler } = require('./services/matchScheduler');
 const PresenceRoutes = require('./routes/presence.routes.js');
 const supabaseHealthMonitor = require('./services/supabaseHealthMonitor');
 const autoRecoveryService = require('./services/autoRecoveryService');
@@ -247,8 +246,7 @@ app.listen(PORT, () => {
   console.log(`🔧 Environment: ${process.env.NODE_ENV || 'development'}`);
   console.log(`\n💳 Ready to process M-Pesa payments!\n`);
 
-  // ⛔ Match event scheduler DISABLED - Admin will manually fetch matches via API only
-  // startMatchEventScheduler(5000); // Check every 5 seconds
+  // Match events are handled by the dedicated persistent worker, not a request-serving process.
 });
 
 module.exports = app;

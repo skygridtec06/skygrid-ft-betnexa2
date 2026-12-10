@@ -129,8 +129,8 @@ router.get('/remind-inactive', async (req, res) => {
 /**
  * GET /api/cron/match-events-tick
  *
- * Executes all due scheduled match events. This is the production-safe
- * scheduler path for Vercel serverless deployments.
+ * Executes all due scheduled match events using the minute-level Vercel Cron
+ * fallback. For second-level scheduling, run the persistent worker instead.
  */
 router.get('/match-events-tick', async (req, res) => {
   if (!authorizeCron(req, res)) return;
