@@ -5,10 +5,12 @@
  */
 
 const express = require('express');
-const crypto = require('crypto');
 const router = express.Router();
 const supabase = require('../services/database');
 const { sendB2CPayment, requestAccountBalanceQuery, MIN_SINGLE_AMOUNT, MAX_SINGLE_AMOUNT, MAX_DAILY_AMOUNT } = require('../services/darajaB2CService');
+const { normalizeDarajaPhoneNumber } = require('../services/darajaTestService');
+
+const B2C_FAVORITE_SETTING_PREFIX = 'b2c_favorite_phone:';
 
 // Mirrors the checkAdmin pattern used across the other admin route files
 async function checkAdmin(req, res, next) {
@@ -50,27 +52,89 @@ function nairobiDayStartIso() {
   return nairobiNow.toISOString();
 }
 
-// POST /api/admin/daraja-b2c/send — requires body.confirm === true as a deliberate second step
+// GET /api/admin/daraja-b2c/favorites — shared recipient numbers for admins
+router.get('/favorites', checkAdmin, async (req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from('settings')
+      .select('setting_value')
+      .like('setting_key', `${B2C_FAVORITE_SETTING_PREFIX}%`)
+      .order('setting_value', { ascending: true });
+
+    if (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+
+    const favorites = [...new Set((data || [])
+      .map((row) => row.setting_value)
+      .filter((value) => typeof value === 'string' && value))];
+    return res.json({ success: true, favorites });
+  } catch (error) {
+    console.error('❌ [B2C] Failed to load favorite numbers:', error.message);
+    return res.status(500).json({ success: false, error: 'Failed to load favorite numbers' });
+  }
+});
+
+// POST /api/admin/daraja-b2c/favorites — save a shared recipient number
+router.post('/favorites', checkAdmin, async (req, res) => {
+  try {
+    const favoritePhone = normalizeDarajaPhoneNumber(req.body.recipientPhone);
+    const { error } = await supabase
+      .from('settings')
+      .upsert({
+        setting_key: `${B2C_FAVORITE_SETTING_PREFIX}${favoritePhone}`,
+        setting_value: favoritePhone,
+        data_type: 'string',
+        description: 'Shared B2C favorite recipient phone number',
+        updated_by: req.user.id,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: 'setting_key' });
+
+    if (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+    return res.json({ success: true, favorite: favoritePhone });
+  } catch (error) {
+    if (error.message === 'Phone number must be a valid Kenyan mobile number') {
+      return res.status(400).json({ success: false, error: error.message });
+    }
+    console.error('❌ [B2C] Failed to save favorite number:', error.message);
+    return res.status(500).json({ success: false, error: 'Failed to save favorite number' });
+  }
+});
+
+// DELETE /api/admin/daraja-b2c/favorites/:favoritePhone — remove a shared recipient number
+router.delete('/favorites/:favoritePhone', checkAdmin, async (req, res) => {
+  try {
+    const favoritePhone = normalizeDarajaPhoneNumber(req.params.favoritePhone);
+    const { error } = await supabase
+      .from('settings')
+      .delete()
+      .eq('setting_key', `${B2C_FAVORITE_SETTING_PREFIX}${favoritePhone}`);
+
+    if (error) {
+      return res.status(500).json({ success: false, error: error.message });
+    }
+    return res.json({ success: true, favorite: favoritePhone });
+  } catch (error) {
+    if (error.message === 'Phone number must be a valid Kenyan mobile number') {
+      return res.status(400).json({ success: false, error: error.message });
+    }
+    console.error('❌ [B2C] Failed to remove favorite number:', error.message);
+    return res.status(500).json({ success: false, error: 'Failed to remove favorite number' });
+  }
+});
+
+// POST /api/admin/daraja-b2c/send — requires an explicit send action from an admin
 router.post('/send', checkAdmin, async (req, res) => {
   try {
-    const { recipientPhone, amount, remarks, commandId, confirm, adminPin } = req.body;
+    const { recipientPhone, amount, remarks, commandId, confirm } = req.body;
 
     if (!recipientPhone || !amount) {
       return res.status(400).json({ success: false, error: 'recipientPhone and amount are required' });
     }
     if (confirm !== true) {
       return res.status(400).json({ success: false, error: 'Explicit confirm:true is required to send money' });
-    }
-    if (typeof adminPin !== 'string' || !/^\d{6}$/.test(adminPin)) {
-      return res.status(400).json({ success: false, error: 'A six-digit admin PIN is required' });
-    }
-    const configuredAdminPin = process.env.DARAJA_B2C_ADMIN_PIN;
-    if (!configuredAdminPin || !/^\d{6}$/.test(configuredAdminPin)) {
-      console.error('❌ [B2C] DARAJA_B2C_ADMIN_PIN is not configured as a six-digit PIN');
-      return res.status(503).json({ success: false, error: 'Admin payment PIN is not configured on the server' });
-    }
-    if (!crypto.timingSafeEqual(Buffer.from(adminPin), Buffer.from(configuredAdminPin))) {
-      return res.status(401).json({ success: false, error: 'Incorrect admin PIN' });
     }
     if (!supabase) {
       return res.status(500).json({ success: false, error: 'Database not initialized' });

@@ -27,6 +27,10 @@ import { EarningsCalculator } from "@/components/EarningsCalculator";
 import { buildApiUrl } from "@/lib/api";
 import { isApiManagedGameId } from "@/lib/gameSorting";
 import {
+  readAdminTransactionsCache,
+  writeAdminTransactionsCache,
+} from "@/lib/adminTransactionsCache";
+import {
   buildUtcIsoFromEatDateTime,
   estimateMatchEventClockAnchor,
   formatMatchEventCountdown,
@@ -456,6 +460,11 @@ const AdminPortal = () => {
   const [allTransactions, setAllTransactions] = useState<any[]>([]);
   const [allPayments, setAllPayments] = useState<any[]>([]);
   const [transactionLoadError, setTransactionLoadError] = useState('');
+  const [transactionCacheUpdatedAt, setTransactionCacheUpdatedAt] = useState<number | null>(null);
+  const [usingCachedTransactions, setUsingCachedTransactions] = useState(false);
+  const [transactionCacheError, setTransactionCacheError] = useState('');
+  const transactionDataInitializedRef = useRef(false);
+  const transactionCachePhoneRef = useRef(loggedInUser?.phone || '');
   const [cancelingPendingTransactions, setCancelingPendingTransactions] = useState(false);
   const [c2bMismatches, setC2bMismatches] = useState<any[]>([]);
   const [loadingC2bMismatches, setLoadingC2bMismatches] = useState(false);
@@ -2528,13 +2537,57 @@ const AdminPortal = () => {
     }
   };
 
-  // Fetch all transactions
+  const loadCachedTransactions = async (showEmptyMessage = true) => {
+    const phone = loggedInUser?.phone || '';
+    if (!phone) {
+      setTransactionCacheError('Admin phone is required to load cached transactions.');
+      return false;
+    }
+
+    try {
+      const cached = await readAdminTransactionsCache(phone);
+      if (!cached) {
+        if (showEmptyMessage) setTransactionCacheError('No saved transaction cache is available on this device yet.');
+        return false;
+      }
+
+      setAllTransactions(cached.transactions);
+      setActivationFees(cached.activationFees);
+      setTransactionCacheUpdatedAt(cached.cachedAt);
+      setUsingCachedTransactions(true);
+      setTransactionCacheError('');
+      transactionCachePhoneRef.current = phone;
+      transactionDataInitializedRef.current = true;
+      return true;
+    } catch (error) {
+      console.error('Failed to load cached transactions:', error);
+      setTransactionCacheError(error instanceof Error ? error.message : 'Could not load cached transactions.');
+      return false;
+    }
+  };
+
+  // Show the last saved transaction snapshot immediately, then refresh it from the database.
   const fetchAllTransactions = async () => {
+    const phone = loggedInUser?.phone || '';
+    if (transactionCachePhoneRef.current !== phone) {
+      transactionCachePhoneRef.current = phone;
+      transactionDataInitializedRef.current = false;
+      setAllTransactions([]);
+      setActivationFees([]);
+      setTransactionCacheUpdatedAt(null);
+      setUsingCachedTransactions(false);
+    }
+
     setLoadingTransactions(true);
     setTransactionLoadError('');
+    setTransactionCacheError('');
+
+    if (!transactionDataInitializedRef.current) {
+      await loadCachedTransactions(false);
+    }
+
     try {
       const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
-      const phone = loggedInUser?.phone || '';
       const response = await fetch(`${apiUrl}/api/admin/transactions?phone=${encodeURIComponent(phone)}`, {
         method: 'GET',
         headers: { 'Content-Type': 'application/json' }
@@ -2543,8 +2596,28 @@ const AdminPortal = () => {
       if (!response.ok || !data.success || !Array.isArray(data.transactions)) {
         throw new Error(data.error || `Transactions request failed with HTTP ${response.status}`);
       }
+
+      const nextActivationFees = data.activation_fees || [];
+      const cachedAt = Date.now();
       setAllTransactions(data.transactions);
-      setActivationFees(data.activation_fees || []);
+      setActivationFees(nextActivationFees);
+      setTransactionCacheUpdatedAt(cachedAt);
+      setUsingCachedTransactions(false);
+      transactionDataInitializedRef.current = true;
+      setTransactionCacheError('');
+
+      try {
+        await writeAdminTransactionsCache(phone, {
+          transactions: data.transactions,
+          activationFees: nextActivationFees,
+          cachedAt,
+        });
+      } catch (cacheError) {
+        console.error('Failed to save transaction cache:', cacheError);
+        setTransactionCacheError(cacheError instanceof Error
+          ? cacheError.message
+          : 'Transactions loaded, but the local cache could not be saved.');
+      }
     } catch (error) {
       console.error("Failed to fetch transactions:", error);
       setTransactionLoadError(error instanceof Error ? error.message : 'Failed to load all transactions.');
@@ -2554,6 +2627,7 @@ const AdminPortal = () => {
   };
 
   const updateAdminTransactionStatus = async (transaction: any, status: 'pending' | 'completed' | 'failed') => {
+    let nextActivationFees = activationFees;
     if (transaction.fee_record_id) {
       const action = status === 'completed'
         ? 'mark-completed'
@@ -2570,16 +2644,36 @@ const AdminPortal = () => {
       if (!response.ok || !data.success) {
         throw new Error(data.error || data.message || 'Failed to update fee status');
       }
-      setActivationFees((current) => current.map((fee) =>
+      nextActivationFees = activationFees.map((fee) =>
         fee.id === transaction.fee_record_id ? { ...fee, status } : fee
-      ));
+      );
+      setActivationFees(nextActivationFees);
     } else {
       await updateTransactionStatus(transaction.id, status, loggedInUser?.phone);
     }
 
-    setAllTransactions((current) => current.map((item) =>
+    const nextTransactions = allTransactions.map((item) =>
       item.id === transaction.id ? { ...item, status } : item
-    ));
+    );
+    setAllTransactions(nextTransactions);
+
+    if (loggedInUser?.phone) {
+      const cachedAt = Date.now();
+      try {
+        await writeAdminTransactionsCache(loggedInUser.phone, {
+          transactions: nextTransactions,
+          activationFees: nextActivationFees,
+          cachedAt,
+        });
+        setTransactionCacheUpdatedAt(cachedAt);
+        setUsingCachedTransactions(false);
+      } catch (error) {
+        console.error('Failed to update transaction cache after status change:', error);
+        setTransactionCacheError(error instanceof Error
+          ? error.message
+          : 'Status updated, but the local transaction cache could not be updated.');
+      }
+    }
   };
 
   const cancelAllPendingTransactions = async () => {
@@ -5460,16 +5554,31 @@ const AdminPortal = () => {
                   <Button
                     size="sm"
                     variant="outline"
+                    onClick={() => void loadCachedTransactions()}
+                    disabled={loadingTransactions || cancelingPendingTransactions}
+                  >
+                    <Download className="mr-1 h-3.5 w-3.5" /> Load Cache
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
                     onClick={fetchAllTransactions}
                     disabled={loadingTransactions || cancelingPendingTransactions}
                   >
-                    {loadingTransactions ? '...' : '↻ Refresh'}
+                    {loadingTransactions ? 'Refreshing...' : '↻ Refresh'}
                   </Button>
                 </div>
               </div>
               <p className="mt-2 text-xs text-muted-foreground">
                 Loaded {filteredTransactions.length.toLocaleString()} matching records across deposits, withdrawals, activation fees, and priority fees.
+                {transactionCacheUpdatedAt && (
+                  <> Snapshot: {formatTransactionDateInEAT(new Date(transactionCacheUpdatedAt).toISOString())}{usingCachedTransactions ? ' (cached on this device)' : ''}.</>
+                )}
+                {loadingTransactions && ' Refreshing from the database...'}
               </p>
+              {transactionCacheError && (
+                <p role="status" className="mt-2 text-xs text-amber-500">{transactionCacheError}</p>
+              )}
             </Card>
             {transactionLoadError && (
               <p role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
