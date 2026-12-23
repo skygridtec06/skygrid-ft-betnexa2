@@ -3,11 +3,37 @@ import { buildApiUrl } from '@/lib/api';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from '@/components/ui/dialog';
-import { Wallet, DollarSign, RefreshCw, Send, Loader2, Star, Trash2 } from 'lucide-react';
+import { Wallet, DollarSign, RefreshCw, Send, Loader2, LockKeyhole, UnlockKeyhole } from 'lucide-react';
 
 interface BalanceSnapshot {
   utilityAvailable: number | null;
   fetchedAt: string;
+}
+
+const PAYBILL_BALANCE_CACHE_KEY = 'admin-paybill-balance-snapshot';
+const PAYBILL_BALANCE_POLL_INTERVAL_MS = 3000;
+const PAYBILL_BALANCE_MAX_POLLS = 4;
+const DEFAULT_B2C_RECIPIENT_PHONE = '0740176944';
+
+function readCachedPaybillBalance(): BalanceSnapshot | null {
+  try {
+    const cached = window.localStorage.getItem(PAYBILL_BALANCE_CACHE_KEY);
+    if (!cached) return null;
+
+    const snapshot = JSON.parse(cached) as BalanceSnapshot;
+    if (
+      typeof snapshot.utilityAvailable !== 'number'
+      || !Number.isFinite(snapshot.utilityAvailable)
+      || typeof snapshot.fetchedAt !== 'string'
+      || !Number.isFinite(Date.parse(snapshot.fetchedAt))
+    ) {
+      return null;
+    }
+    return snapshot;
+  } catch (error) {
+    console.warn('Failed to read cached paybill balance:', error);
+    return null;
+  }
 }
 
 export const HeaderBalances = ({ adminPhone }: { adminPhone: string }) => {
@@ -15,22 +41,31 @@ export const HeaderBalances = ({ adminPhone }: { adminPhone: string }) => {
   const [loadingSms, setLoadingSms] = useState(false);
   const [smsError, setSmsError] = useState('');
 
-  const [snapshot, setSnapshot] = useState<BalanceSnapshot | null>(null);
+  const [snapshot, setSnapshot] = useState<BalanceSnapshot | null>(() => readCachedPaybillBalance());
   const [loadingPaybill, setLoadingPaybill] = useState(false);
   const [paybillError, setPaybillError] = useState('');
 
   const [sendOpen, setSendOpen] = useState(false);
-  const [recipientPhone, setRecipientPhone] = useState('');
-  const [recipientChoice, setRecipientChoice] = useState('other');
-  const [favoritePhones, setFavoritePhones] = useState<string[]>([]);
-  const [loadingFavorites, setLoadingFavorites] = useState(false);
-  const [favoriteAction, setFavoriteAction] = useState(false);
-  const [favoriteError, setFavoriteError] = useState('');
+  const [recipientPhone, setRecipientPhone] = useState(DEFAULT_B2C_RECIPIENT_PHONE);
+  const [recipientEditable, setRecipientEditable] = useState(false);
+  const [showRecipientPassword, setShowRecipientPassword] = useState(false);
+  const [recipientPassword, setRecipientPassword] = useState('');
+  const [changePasswordInput, setChangePasswordInput] = useState('');
+  const [authorizingRecipientChange, setAuthorizingRecipientChange] = useState(false);
+  const [recipientChangeError, setRecipientChangeError] = useState('');
   const [amount, setAmount] = useState('');
-  const [remarks, setRemarks] = useState('');
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState('');
   const [sendSuccess, setSendSuccess] = useState('');
+
+  useEffect(() => {
+    if (!snapshot) return;
+    try {
+      window.localStorage.setItem(PAYBILL_BALANCE_CACHE_KEY, JSON.stringify(snapshot));
+    } catch (error) {
+      console.warn('Failed to cache paybill balance:', error);
+    }
+  }, [snapshot]);
 
   const fetchSmsBalance = async () => {
     if (!adminPhone) return;
@@ -72,35 +107,6 @@ export const HeaderBalances = ({ adminPhone }: { adminPhone: string }) => {
     }
   };
 
-  const loadFavoritePhones = async () => {
-    if (!adminPhone) return;
-    setLoadingFavorites(true);
-    setFavoriteError('');
-    try {
-      const response = await fetch(buildApiUrl(
-        `/api/admin/daraja-b2c/favorites?phone=${encodeURIComponent(adminPhone)}`,
-      ));
-      const data = await response.json();
-      if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Failed to load favorite numbers');
-      }
-
-      const favorites: string[] = data.favorites || [];
-      setFavoritePhones(favorites);
-      if (favorites.length > 0) {
-        setRecipientChoice(favorites[0]);
-        setRecipientPhone(favorites[0]);
-      } else {
-        setRecipientChoice('other');
-        setRecipientPhone('');
-      }
-    } catch (error) {
-      setFavoriteError(error instanceof Error ? error.message : 'Failed to load favorite numbers');
-    } finally {
-      setLoadingFavorites(false);
-    }
-  };
-
   const refreshPaybillBalance = async () => {
     if (!adminPhone) {
       setPaybillError('Admin phone is required to fetch paybill balance');
@@ -117,12 +123,12 @@ export const HeaderBalances = ({ adminPhone }: { adminPhone: string }) => {
       const data = await response.json();
       if (!response.ok || !data.success) throw new Error(data.error || 'Failed to request balance');
 
-      for (let attempt = 0; attempt < 12; attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 5000));
+      for (let attempt = 0; attempt < PAYBILL_BALANCE_MAX_POLLS; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, PAYBILL_BALANCE_POLL_INTERVAL_MS));
         const latest = await fetchLatestPaybillBalance(data.requestedAt);
         if (latest.fresh) return;
       }
-      throw new Error('Safaricom has not returned the latest paybill balance yet. Try refreshing again shortly.');
+      throw new Error('Safaricom has not returned a new balance within 12 seconds. The last confirmed balance remains displayed; try refreshing again shortly.');
     } catch (error) {
       setPaybillError(error instanceof Error ? error.message : 'Failed to request balance');
     } finally {
@@ -138,66 +144,38 @@ export const HeaderBalances = ({ adminPhone }: { adminPhone: string }) => {
     }
   }, [adminPhone]);
 
-  useEffect(() => {
-    if (sendOpen) void loadFavoritePhones();
-  }, [sendOpen, adminPhone]);
-
-  const handleRecipientChoice = (choice: string) => {
-    setRecipientChoice(choice);
-    setRecipientPhone(choice === 'other' ? '' : choice);
-    setFavoriteError('');
-  };
-
-  const saveFavoritePhone = async () => {
-    if (!recipientPhone.trim() || favoriteAction) return;
-    setFavoriteAction(true);
-    setFavoriteError('');
+  const authorizeRecipientChange = async () => {
+    if (!changePasswordInput || authorizingRecipientChange) return;
+    setAuthorizingRecipientChange(true);
+    setRecipientChangeError('');
     try {
-      const response = await fetch(buildApiUrl('/api/admin/daraja-b2c/favorites'), {
+      const response = await fetch(buildApiUrl('/api/admin/daraja-b2c/authorize-recipient-change'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone: adminPhone, recipientPhone }),
-      });
-      const data = await response.json();
-      if (!response.ok || !data.success || !data.favorite) {
-        throw new Error(data.error || 'Failed to save favorite number');
-      }
-      const nextFavorites = [...new Set([...favoritePhones, data.favorite])].sort();
-      setFavoritePhones(nextFavorites);
-      setRecipientChoice(data.favorite);
-      setRecipientPhone(data.favorite);
-    } catch (error) {
-      setFavoriteError(error instanceof Error ? error.message : 'Failed to save favorite number');
-    } finally {
-      setFavoriteAction(false);
-    }
-  };
-
-  const removeFavoritePhone = async () => {
-    if (recipientChoice === 'other' || favoriteAction) return;
-    setFavoriteAction(true);
-    setFavoriteError('');
-    try {
-      const response = await fetch(buildApiUrl(
-        `/api/admin/daraja-b2c/favorites/${encodeURIComponent(recipientChoice)}`,
-      ), {
-        method: 'DELETE',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone: adminPhone }),
+        body: JSON.stringify({ phone: adminPhone, password: changePasswordInput }),
       });
       const data = await response.json();
       if (!response.ok || !data.success) {
-        throw new Error(data.error || 'Failed to remove favorite number');
+        throw new Error(data.error || 'Recipient change authorization failed');
       }
-      const nextFavorites = favoritePhones.filter((phone) => phone !== recipientChoice);
-      setFavoritePhones(nextFavorites);
-      setRecipientChoice('other');
+
+      setRecipientPassword(changePasswordInput);
       setRecipientPhone('');
+      setRecipientEditable(true);
+      setShowRecipientPassword(false);
+      setChangePasswordInput('');
     } catch (error) {
-      setFavoriteError(error instanceof Error ? error.message : 'Failed to remove favorite number');
+      setRecipientChangeError(error instanceof Error ? error.message : 'Recipient change authorization failed');
     } finally {
-      setFavoriteAction(false);
+      setAuthorizingRecipientChange(false);
     }
+  };
+
+  const lockRecipientNumber = () => {
+    setRecipientPhone(DEFAULT_B2C_RECIPIENT_PHONE);
+    setRecipientEditable(false);
+    setRecipientPassword('');
+    setRecipientChangeError('');
   };
 
   const handleSendClick = async () => {
@@ -221,18 +199,38 @@ export const HeaderBalances = ({ adminPhone }: { adminPhone: string }) => {
       const response = await fetch(buildApiUrl('/api/admin/daraja-b2c/send'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ phone: adminPhone, recipientPhone, amount, remarks, confirm: true }),
+        body: JSON.stringify({
+          phone: adminPhone,
+          recipientPhone,
+          amount,
+          confirm: true,
+          recipientChangePassword: recipientEditable ? recipientPassword : undefined,
+        }),
       });
       const data = await response.json();
       if (!response.ok || !data.success) throw new Error(data.error || 'Failed to send payment');
       setSendSuccess(`Payment request accepted (ref: ${data.originatorConversationId})`);
-      if (recipientChoice === 'other') setRecipientPhone('');
       setAmount('');
-      setRemarks('');
+      lockRecipientNumber();
     } catch (error) {
       setSendError(error instanceof Error ? error.message : 'Failed to send payment');
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleSendDialogOpenChange = (open: boolean) => {
+    setSendOpen(open);
+    if (!open) {
+      setRecipientPhone(DEFAULT_B2C_RECIPIENT_PHONE);
+      setRecipientEditable(false);
+      setShowRecipientPassword(false);
+      setRecipientPassword('');
+      setChangePasswordInput('');
+      setRecipientChangeError('');
+      setAmount('');
+      setSendError('');
+      setSendSuccess('');
     }
   };
 
@@ -249,91 +247,139 @@ export const HeaderBalances = ({ adminPhone }: { adminPhone: string }) => {
         </button>
       </div>
 
-      <div className="flex items-center gap-2 rounded-md border border-border bg-card px-3 py-2">
-        <DollarSign className="h-4 w-4 text-primary" />
-        <span className="text-xs text-muted-foreground">Paybill:</span>
-        <span className="text-sm font-bold text-foreground">
-          {loadingPaybill ? '...' : paybillError ? '—' : (snapshot?.utilityAvailable != null ? `KSH ${snapshot.utilityAvailable.toLocaleString()}` : '—')}
-        </span>
-        <button onClick={refreshPaybillBalance} disabled={loadingPaybill} aria-label="Refresh paybill balance">
-          <RefreshCw className={`h-3.5 w-3.5 text-muted-foreground ${loadingPaybill ? 'animate-spin' : ''}`} />
-        </button>
+      <div className="flex flex-col items-start gap-1">
+        <div className="flex items-center gap-2 rounded-md border border-border bg-card px-3 py-2">
+          <DollarSign className="h-4 w-4 text-primary" />
+          <span className="text-xs text-muted-foreground">Paybill:</span>
+          <span
+            className="text-sm font-bold text-foreground"
+            title={snapshot
+              ? `Last confirmed by Safaricom: ${new Date(snapshot.fetchedAt).toLocaleString()}`
+              : 'No confirmed balance snapshot yet'}
+          >
+            {snapshot?.utilityAvailable != null ? `KSH ${snapshot.utilityAvailable.toLocaleString()}` : '—'}
+          </span>
+          <button
+            onClick={refreshPaybillBalance}
+            disabled={loadingPaybill}
+            aria-label={loadingPaybill ? 'Refreshing paybill balance; showing last confirmed balance' : 'Refresh paybill balance'}
+            title={loadingPaybill ? 'Showing the last confirmed balance while Safaricom processes the refresh' : 'Refresh paybill balance'}
+          >
+            <RefreshCw className={`h-3.5 w-3.5 text-muted-foreground ${loadingPaybill ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
+        {paybillError && <p role="alert" className="max-w-xs text-xs text-destructive">{paybillError}</p>}
       </div>
 
-      <Dialog open={sendOpen} onOpenChange={setSendOpen}>
+      <Dialog open={sendOpen} onOpenChange={handleSendDialogOpenChange}>
         <DialogTrigger asChild>
           <Button variant="hero" size="sm">
             <Send className="mr-1 h-4 w-4" /> Send Money
           </Button>
         </DialogTrigger>
         <DialogContent className="w-[calc(100vw_-_2rem)] max-w-md max-h-[calc(100dvh_-_2rem)] overflow-y-auto p-4 sm:p-6">
-          <DialogHeader className="text-center sm:text-left">
-            <DialogTitle>Send Money (B2C Payout)</DialogTitle>
-            <DialogDescription>Sends real money from the paybill to the recipient's M-Pesa number.</DialogDescription>
+          <DialogHeader>
+            <DialogTitle>Send Money</DialogTitle>
+            <DialogDescription>Send a payout from the business paybill.</DialogDescription>
           </DialogHeader>
-          <div className="space-y-3">
-            <div className="flex gap-2">
-              <select
-                aria-label="Choose favorite recipient or other number"
-                className="h-10 min-w-0 flex-1 rounded-md border border-input bg-background px-3 py-2 text-sm"
-                value={recipientChoice}
-                onChange={(event) => handleRecipientChoice(event.target.value)}
-                disabled={loadingFavorites || favoriteAction}
-              >
-                {favoritePhones.map((phone) => (
-                  <option key={phone} value={phone}>{phone}</option>
-                ))}
-                <option value="other">Other number</option>
-              </select>
-              {recipientChoice !== 'other' && (
+          <div className="space-y-4">
+            <div className="space-y-2">
+              <label htmlFor="b2c-recipient-phone" className="text-sm font-medium text-foreground">Recipient number</label>
+              <div className="flex gap-2">
+                <Input
+                  id="b2c-recipient-phone"
+                  type="tel"
+                  inputMode="tel"
+                  autoComplete="tel"
+                  value={recipientPhone}
+                  onChange={(event) => setRecipientPhone(event.target.value)}
+                  readOnly={!recipientEditable}
+                  className={!recipientEditable ? 'bg-muted/40' : ''}
+                  placeholder="07XXXXXXXX"
+                />
                 <Button
                   type="button"
-                  variant="outline"
-                  size="icon"
-                  aria-label="Remove selected favorite number"
-                  title="Remove favorite"
-                  onClick={() => void removeFavoritePhone()}
-                  disabled={favoriteAction}
+                  className={recipientEditable ? '' : 'bg-emerald-600 text-white hover:bg-emerald-700'}
+                  variant={recipientEditable ? 'outline' : 'default'}
+                  onClick={() => {
+                    if (recipientEditable) {
+                      lockRecipientNumber();
+                    } else {
+                      setShowRecipientPassword(true);
+                      setRecipientChangeError('');
+                    }
+                  }}
                 >
-                  {favoriteAction ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                  {recipientEditable ? <LockKeyhole className="mr-2 h-4 w-4" /> : <UnlockKeyhole className="mr-2 h-4 w-4" />}
+                  {recipientEditable ? 'Lock' : 'Change'}
                 </Button>
-              )}
+              </div>
             </div>
-            <div className="flex gap-2">
-              {recipientChoice === 'other' ? (
-                <>
-                  <Input
-                    placeholder="Recipient phone (07XXXXXXXX)"
-                    value={recipientPhone}
-                    onChange={(e) => setRecipientPhone(e.target.value)}
-                  />
+
+            {showRecipientPassword && (
+              <div className="space-y-3 rounded-lg border border-border bg-muted/30 p-3">
+                <label htmlFor="b2c-recipient-password" className="text-sm font-medium text-foreground">
+                  Authorization password
+                </label>
+                <Input
+                  id="b2c-recipient-password"
+                  type="password"
+                  autoComplete="current-password"
+                  value={changePasswordInput}
+                  onChange={(event) => setChangePasswordInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') void authorizeRecipientChange();
+                  }}
+                  placeholder="Enter password to change recipient"
+                  disabled={authorizingRecipientChange}
+                />
+                <div className="flex justify-end gap-2">
                   <Button
                     type="button"
-                    variant="outline"
-                    size="icon"
-                    aria-label="Save recipient as favorite"
-                    title="Save number to shared favorites"
-                    onClick={() => void saveFavoritePhone()}
-                    disabled={!recipientPhone.trim() || favoriteAction}
+                    variant="ghost"
+                    onClick={() => {
+                      setShowRecipientPassword(false);
+                      setChangePasswordInput('');
+                      setRecipientChangeError('');
+                    }}
+                    disabled={authorizingRecipientChange}
                   >
-                    {favoriteAction ? <Loader2 className="h-4 w-4 animate-spin" /> : <Star className="h-4 w-4" />}
+                    Cancel
                   </Button>
-                </>
-              ) : (
-                <div className="flex h-10 w-full items-center rounded-md border border-input bg-muted/40 px-3 text-sm text-foreground">
-                  {recipientPhone}
+                  <Button
+                    type="button"
+                    onClick={() => void authorizeRecipientChange()}
+                    disabled={!changePasswordInput || authorizingRecipientChange}
+                  >
+                    {authorizingRecipientChange ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <UnlockKeyhole className="mr-2 h-4 w-4" />}
+                    {authorizingRecipientChange ? 'Checking...' : 'Unlock'}
+                  </Button>
                 </div>
-              )}
+                {recipientChangeError && <p role="alert" className="text-sm text-destructive">{recipientChangeError}</p>}
+              </div>
+            )}
+
+            {recipientEditable && (
+              <p className="text-xs text-muted-foreground">
+                Recipient change is authorized for this payout only. Locking or closing this form restores the default number.
+              </p>
+            )}
+
+            <div className="space-y-2">
+              <label htmlFor="b2c-send-amount" className="text-sm font-medium text-foreground">Amount (KSH)</label>
+              <Input
+                id="b2c-send-amount"
+                type="number"
+                min={10}
+                step={1}
+                value={amount}
+                onChange={(event) => setAmount(event.target.value)}
+                placeholder="Minimum KSH 10"
+              />
             </div>
-            {favoriteError && <p role="alert" className="text-xs text-destructive">{favoriteError}</p>}
-            <p className="text-xs text-muted-foreground">
-              Favorite numbers are shared across admin devices. Use “Other number” for a one-time recipient.
-            </p>
-            <Input placeholder="Amount (KSH; minimum 10)" type="number" min={10} value={amount} onChange={(e) => setAmount(e.target.value)} />
-            <Input placeholder="Remarks (optional)" value={remarks} onChange={(e) => setRemarks(e.target.value)} />
-            <Button className="w-full" onClick={handleSendClick} disabled={sending}>
+            <Button className="w-full" onClick={handleSendClick} disabled={sending || authorizingRecipientChange}>
               {sending ? <Loader2 className="mr-1 h-4 w-4 animate-spin" /> : <Send className="mr-1 h-4 w-4" />}
-              {sending ? 'Sending...' : 'Send'}
+              {sending ? 'Sending...' : 'Send Money'}
             </Button>
             {sendError && <p role="alert" className="text-xs text-destructive">{sendError}</p>}
             {sendSuccess && <p className="text-xs text-green-500">{sendSuccess}</p>}

@@ -5,7 +5,8 @@
  */
 const supabase = require('./database');
 const paymentCache = require('./paymentCache');
-const { sendDepositSms, sendActivationSms, sendAdminDepositNotification } = require('./smsService');
+const { sendDepositSms, sendActivationSms } = require('./smsService');
+const { queueAdminDepositNotification } = require('./adminDepositNotificationService');
 
 function nowIso() {
   return new Date().toISOString();
@@ -234,6 +235,7 @@ async function ensureUserDarajaFunding({
   resultDesc,
   amount,
   phoneNumber,
+  transactionDate,
 }) {
   if (!supabase || !checkoutRequestId) {
     return { success: false, error: 'Missing supabase or checkoutRequestId' };
@@ -366,7 +368,7 @@ async function ensureUserDarajaFunding({
       cachedPaymentType: cached?.payment_type || cached?.paymentType
     }),
     supabase.from('users')
-      .select('account_balance, stakeable_balance, withdrawable_balance, username, phone_number')
+      .select('account_balance, stakeable_balance, withdrawable_balance, username, phone_number, created_at')
       .eq('id', completedTx.user_id)
       .single(),
   ]);
@@ -489,18 +491,20 @@ async function ensureUserDarajaFunding({
   // Admin notification — fire-and-forget so it never blocks the balance credit return
   const smsPhoneForAdmin = completedTx.phone_number || user.phone_number || cached?.phone_number || phoneNumber;
   if (smsPhoneForAdmin) {
-    const usernameForAdmin = user.username || 'Unknown User';
-    // Revenue query + SMS send both non-blocking
-    supabase.from('transactions').select('amount').eq('status', 'completed').eq('type', 'deposit')
-      .then(({ data: revenueData }) => {
-        const totalRevenue = revenueData ? revenueData.reduce((s, tx) => s + parseFloat(tx.amount || 0), 0) : 0;
-        return sendAdminDepositNotification(smsPhoneForAdmin, usernameForAdmin, creditedAmount, paymentType, totalRevenue, mpesaReceipt);
-      })
-      .then((sent) => {
-        if (sent) console.log(`✅ [ensureUserDarajaFunding] Admin SMS sent for ${paymentType} (${mpesaReceipt || 'N/A'})`);
-        else console.error(`❌ [ensureUserDarajaFunding] Admin SMS FAILED for ${paymentType}`);
-      })
-      .catch((e) => console.error('[ensureUserDarajaFunding] Admin notification error:', e.message));
+    try {
+      await queueAdminDepositNotification({
+        userId: completedTx.user_id,
+        userPhone: smsPhoneForAdmin,
+        username: user.username || 'Unknown User',
+        amount: creditedAmount,
+        transactionType: paymentType,
+        mpesaReceipt,
+        accountCreatedAt: user.created_at,
+        transactionDate,
+      });
+    } catch (error) {
+      console.error('[ensureUserDarajaFunding] Could not request confirmed balance for admin SMS:', error.message);
+    }
   }
 
   console.log(`✅ [ensureUserDarajaFunding] User ${completedTx.user_id} credited KSH ${creditedAmount} (${paymentType}). New balance: ${newBalance}`);

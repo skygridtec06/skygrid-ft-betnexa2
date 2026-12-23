@@ -147,7 +147,6 @@ async function sendB2CPayment({ recipientPhone, amount, commandId, remarks, occa
  */
 async function requestAccountBalanceQuery({ remarks } = {}) {
   const config = getB2CConfig();
-  const originatorConversationId = `BAL-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 
   const payload = {
     Initiator: config.initiatorName,
@@ -167,7 +166,7 @@ async function requestAccountBalanceQuery({ remarks } = {}) {
   }
 
   return {
-    originatorConversationId,
+    originatorConversationId: response.OriginatorConversationID || null,
     conversationId: response.ConversationID,
     responseCode: response.ResponseCode,
     responseDescription: response.ResponseDescription,

@@ -9,6 +9,7 @@ const router = express.Router();
 const supabase = require('../services/database');
 const { sendB2CPayment, requestAccountBalanceQuery, MIN_SINGLE_AMOUNT, MAX_SINGLE_AMOUNT, MAX_DAILY_AMOUNT } = require('../services/darajaB2CService');
 const { normalizeDarajaPhoneNumber } = require('../services/darajaTestService');
+const { DEFAULT_B2C_RECIPIENT, isValidRecipientChangePin } = require('../services/b2cRecipientAuthorization');
 
 const B2C_FAVORITE_SETTING_PREFIX = 'b2c_favorite_phone:';
 
@@ -125,10 +126,23 @@ router.delete('/favorites/:favoritePhone', checkAdmin, async (req, res) => {
   }
 });
 
+router.post('/authorize-recipient-change', checkAdmin, (req, res) => {
+  if (!process.env.DARAJA_B2C_ADMIN_PIN) {
+    return res.status(503).json({
+      success: false,
+      error: 'Recipient change authorization is not configured on the server',
+    });
+  }
+  if (!isValidRecipientChangePin(req.body.password)) {
+    return res.status(403).json({ success: false, error: 'Incorrect authorization password' });
+  }
+  return res.json({ success: true });
+});
+
 // POST /api/admin/daraja-b2c/send — requires an explicit send action from an admin
 router.post('/send', checkAdmin, async (req, res) => {
   try {
-    const { recipientPhone, amount, remarks, commandId, confirm } = req.body;
+    const { recipientPhone, amount, remarks, commandId, confirm, recipientChangePassword } = req.body;
 
     if (!recipientPhone || !amount) {
       return res.status(400).json({ success: false, error: 'recipientPhone and amount are required' });
@@ -138,6 +152,22 @@ router.post('/send', checkAdmin, async (req, res) => {
     }
     if (!supabase) {
       return res.status(500).json({ success: false, error: 'Database not initialized' });
+    }
+
+    let normalizedRecipient;
+    try {
+      normalizedRecipient = normalizeDarajaPhoneNumber(recipientPhone);
+    } catch (error) {
+      return res.status(400).json({ success: false, error: error.message });
+    }
+    if (normalizedRecipient !== DEFAULT_B2C_RECIPIENT && !isValidRecipientChangePin(recipientChangePassword)) {
+      const status = process.env.DARAJA_B2C_ADMIN_PIN ? 403 : 503;
+      return res.status(status).json({
+        success: false,
+        error: status === 503
+          ? 'Recipient change authorization is not configured on the server'
+          : 'A valid recipient-change password is required to send to this number',
+      });
     }
 
     const roundedAmount = Math.round(parseFloat(amount));
@@ -171,7 +201,7 @@ router.post('/send', checkAdmin, async (req, res) => {
       });
     }
 
-    const result = await sendB2CPayment({ recipientPhone, amount: roundedAmount, commandId, remarks });
+    const result = await sendB2CPayment({ recipientPhone: normalizedRecipient, amount: roundedAmount, commandId, remarks });
 
     const { error: insertError } = await supabase.from('b2c_transactions').insert({
       originator_conversation_id: result.originatorConversationId,

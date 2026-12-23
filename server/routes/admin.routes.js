@@ -3326,6 +3326,7 @@ router.get('/daraja-test/status', checkAdmin, async (req, res) => {
           resultDesc: callbackData.resultDesc,
           amount: callbackData.amount || null,
           phoneNumber: callbackData.phoneNumber || null,
+          transactionDate: callbackData.transactionDate || null,
         });
 
         if (!funding.success) {
@@ -3352,6 +3353,7 @@ router.get('/daraja-test/status', checkAdmin, async (req, res) => {
         mpesaReceipt: queryResult.mpesaReceipt || queryResult.MpesaReceiptNumber || null,
         resultCode: queryResult.resultCode ?? queryResult.ResultCode,
         resultDesc: queryResult.resultDesc || queryResult.ResultDesc,
+        transactionDate: queryResult.TransactionDate || queryResult.transactionDate || null,
       });
 
       if (!funding.success) {

@@ -10,6 +10,7 @@ const paymentCache = require('../services/paymentCache.js');
 const { ensureAdminDarajaTestFunding } = require('../services/adminDarajaTestFundingService');
 const { ensureUserDarajaFunding, persistUserDarajaTerminalStatus } = require('../services/userDarajaFundingService');
 const { sendDepositSms, sendAdminDepositNotification } = require('../services/smsService.js');
+const { completeAdminDepositNotification, queueAdminDepositNotification } = require('../services/adminDepositNotificationService');
 const { findUserByBetnexaId, findUserByPhoneNumber } = require('../services/betnexaIdService.js');
 const { getC2bPayerPhone } = require('../utils/c2bPhoneUtils.js');
 
@@ -63,6 +64,7 @@ router.post('/daraja-admin-test', async (req, res) => {
           resultDesc,
           amount: metadata.Amount || null,
           phoneNumber: metadata.PhoneNumber || null,
+          transactionDate: metadata.TransactionDate || null,
         });
 
         if (!fundingResult.success) {
@@ -130,6 +132,7 @@ router.post('/daraja-user', async (req, res) => {
           resultDesc,
           amount: metadata.Amount || null,
           phoneNumber: metadata.PhoneNumber || null,
+          transactionDate: metadata.TransactionDate || null,
         });
 
         if (!fundingResult.success) {
@@ -147,6 +150,7 @@ router.post('/daraja-user', async (req, res) => {
           mpesaReceipt: metadata.MpesaReceiptNumber || null,
           amount: metadata.Amount || null,
           phoneNumber: metadata.PhoneNumber || null,
+          transactionDate: metadata.TransactionDate || null,
         });
 
         if (!terminalResult.success) {
@@ -267,6 +271,15 @@ router.post('/accountbalance/result', async (req, res) => {
       .upsert({ setting_key: 'mpesa_paybill_balance_snapshot', setting_value: JSON.stringify(snapshot), data_type: 'json' }, { onConflict: 'setting_key' });
     if (saveError) throw saveError;
     console.log('✅ [AccountBalance] Stored latest paybill balance snapshot');
+
+    const notificationResult = await completeAdminDepositNotification({
+      originatorConversationId: result.OriginatorConversationID,
+      conversationId: result.ConversationID,
+      paybillBalance: utilityAccount.available,
+    });
+    if (notificationResult.found && notificationResult.sent) {
+      console.log('✅ [AccountBalance] Sent admin deposit notification with confirmed paybill balance');
+    }
   } catch (error) {
     console.error('❌ [AccountBalance] Result handling error:', error.message);
   }
@@ -289,6 +302,11 @@ router.post('/c2b-validation', async (req, res) => {
     const { BillRefNumber, InvoiceNumber, TransAmount, Amount, MSISDN, TransID } = payload;
     const accountNumber = String(BillRefNumber || InvoiceNumber || '').replace(/\s+/g, '').toUpperCase();
     const amount = parseFloat(TransAmount ?? Amount) || 0;
+    const rawOrgAccountBalance = String(OrgAccountBalance ?? '').replace(/,/g, '').trim();
+    const orgAccountBalance = /^\d+(?:\.\d+)?$/.test(rawOrgAccountBalance)
+      ? Number(rawOrgAccountBalance)
+      : NaN;
+    const hasConfirmedOrgBalance = Number.isFinite(orgAccountBalance) && orgAccountBalance >= 0;
 
     if (amount < 1) {
       console.log(`❌ [C2B VALIDATION] Invalid amount: ${amount}`);
@@ -560,26 +578,54 @@ router.post('/c2b-confirmation', async (req, res) => {
       sendDepositSms(user.phone_number, amount, newBalance).catch(() => {});
     } catch (_) {}
 
-    // Notify admin with today's total revenue (fire-and-forget)
+    // Use Safaricom's transaction callback balance when present; otherwise wait for
+    // the asynchronous AccountBalance callback before notifying the admin.
     try {
-      const todayStart = new Date();
-      todayStart.setHours(0, 0, 0, 0);
-      const todayEnd = new Date();
-      todayEnd.setHours(23, 59, 59, 999);
+      if (hasConfirmedOrgBalance) {
+        const smsSent = await sendAdminDepositNotification(
+          user.phone_number,
+          user.username || 'Unknown',
+          amount,
+          'C2B Paybill',
+          null,
+          mpesaReceipt,
+          {
+            accountCreatedAt: user.created_at,
+            paybillBalance: orgAccountBalance,
+            transactionDate: TransTime,
+          },
+        );
+        if (!smsSent) console.error('[C2B] Admin deposit notification SMS failed');
 
-      const { data: revenueData, error: revErr } = await supabase
-        .from('deposits')
-        .select('amount')
-        .eq('status', 'completed')
-        .gte('created_at', todayStart.toISOString())
-        .lt('created_at', todayEnd.toISOString());
-
-      const totalRevenue = !revErr && revenueData
-        ? revenueData.reduce((sum, dep) => sum + parseFloat(dep.amount || 0), 0)
-        : 0;
-
-      sendAdminDepositNotification(user.phone_number, user.username || 'Unknown', amount, 'C2B Paybill', totalRevenue, mpesaReceipt).catch(() => {});
-    } catch (_) {}
+        const { error: snapshotError } = await supabase
+          .from('settings')
+          .upsert({
+            setting_key: 'mpesa_paybill_balance_snapshot',
+            setting_value: JSON.stringify({
+              accounts: { 'Utility Account': { currency: 'KES', available: orgAccountBalance } },
+              utilityAvailable: orgAccountBalance,
+              fetchedAt: new Date().toISOString(),
+            }),
+            data_type: 'json',
+          }, { onConflict: 'setting_key' });
+        if (snapshotError) {
+          console.error('[C2B] Failed to update cached paybill balance from confirmation:', snapshotError.message);
+        }
+      } else {
+        await queueAdminDepositNotification({
+          userId: user.id,
+          userPhone: user.phone_number,
+          username: user.username || 'Unknown',
+          amount,
+          transactionType: 'C2B Paybill',
+          mpesaReceipt,
+          accountCreatedAt: user.created_at,
+          transactionDate: TransTime,
+        });
+      }
+    } catch (notificationError) {
+      console.error('[C2B] Could not send or queue admin deposit notification:', notificationError.message);
+    }
 
     console.log(`✅ [C2B CONFIRMATION] Complete - ${user.username} credited KSH ${amount}. New balance: KSH ${newBalance}`);
     return res.json({ ResultCode: '0', ResultDesc: 'Accepted' });

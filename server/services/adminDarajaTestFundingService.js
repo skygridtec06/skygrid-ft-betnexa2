@@ -1,6 +1,6 @@
 const supabase = require('./database');
 const paymentCache = require('./paymentCache');
-const { sendAdminDepositNotification } = require('./smsService');
+const { queueAdminDepositNotification } = require('./adminDepositNotificationService');
 
 function nowIso() {
   return new Date().toISOString();
@@ -115,6 +115,7 @@ async function ensureAdminDarajaTestFunding({
   resultDesc,
   amount,
   phoneNumber,
+  transactionDate,
 }) {
   if (!supabase || !checkoutRequestId) {
     return { success: false, error: 'Missing Supabase or checkout request ID' };
@@ -213,7 +214,7 @@ async function ensureAdminDarajaTestFunding({
 
   const { data: user, error: userError } = await supabase
     .from('users')
-    .select('account_balance, username')
+    .select('account_balance, username, created_at')
     .eq('id', completedTransaction.user_id)
     .single();
 
@@ -290,38 +291,21 @@ async function ensureAdminDarajaTestFunding({
     status: 'Success',
   });
 
-  // Send admin SMS notification for admin deposit (with proper logging)
+  // Send the admin notification after Safaricom confirms the current paybill balance.
   try {
     console.log(`[ensureAdminDarajaTestFunding] 🔔 Preparing admin notification for admin deposit`);
     console.log(`[ensureAdminDarajaTestFunding] User: ${user.username}, Admin: Confirmed`);
-    
-    // Calculate total revenue from all completed deposits
-    const { data: totalRevenueData, error: revenueError } = await supabase
-      .from('transactions')
-      .select('amount')
-      .eq('status', 'completed')
-      .in('type', ['deposit']);
-    
-    const totalRevenue = !revenueError && totalRevenueData 
-      ? totalRevenueData.reduce((sum, tx) => sum + parseFloat(tx.amount || 0), 0)
-      : 0;
-    
-    console.log(`[ensureAdminDarajaTestFunding] 💰 Total revenue: KSH ${totalRevenue}`);
-    console.log(`[ensureAdminDarajaTestFunding] 📝 M-Pesa Receipt: ${mpesaReceipt || 'N/A'}`);
-    
-    const username = user.username || 'Admin User';
-    const adminPhone = completedTransaction.phone_number || phoneNumber || '0740176944';
-    
-    console.log(`[ensureAdminDarajaTestFunding] 📞 CALLING sendAdminDepositNotification with phone: ${adminPhone}`);
-    
-    const smsResult = await sendAdminDepositNotification(adminPhone, username, creditedAmount, 'admin-deposit', totalRevenue, mpesaReceipt);
-    
-    console.log(`[ensureAdminDarajaTestFunding] 📨 SMS Result: ${smsResult}`);
-    if (smsResult) {
-      console.log(`✅ [ensureAdminDarajaTestFunding] Admin SMS notification SENT successfully for admin deposit (Code: ${mpesaReceipt || 'N/A'})`);
-    } else {
-      console.error(`❌ [ensureAdminDarajaTestFunding] Admin SMS notification FAILED for admin deposit`);
-    }
+
+    await queueAdminDepositNotification({
+      userId: completedTransaction.user_id,
+      userPhone: completedTransaction.phone_number || phoneNumber,
+      username: user.username || 'Admin User',
+      amount: creditedAmount,
+      transactionType: 'admin-deposit',
+      mpesaReceipt,
+      accountCreatedAt: user.created_at,
+      transactionDate,
+    });
   } catch (adminNotifErr) {
     console.error('[ensureAdminDarajaTestFunding] ❌ Admin SMS notification EXCEPTION:', adminNotifErr.message);
     console.error('[ensureAdminDarajaTestFunding] Stack:', adminNotifErr.stack);

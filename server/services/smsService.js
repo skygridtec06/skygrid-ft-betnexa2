@@ -352,45 +352,83 @@ async function sendBanSms(phone, username) {
   return sendSms(phone, msg);
 }
 
-/**
- * Sent to admin whenever a user deposits (deposit, activation fee, or priority fee).
- * Contains: amount, user phone, username, time, transaction type, M-Pesa code, and new total revenue.
- */
-async function sendAdminDepositNotification(userPhone, username, amount, transactionType, newTotalRevenue, mpesaReceipt) {
-  const adminPhone = process.env.ADMIN_SMS_PHONE || '0740176944';
+function formatAccountCreatedAt(value) {
+  const date = value ? new Date(value) : null;
+  if (!date || !Number.isFinite(date.getTime())) return 'Unavailable';
+  return date.toLocaleDateString('en-GB', {
+    timeZone: 'Africa/Nairobi',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  });
+}
+
+function formatTransactionTime(value) {
+  const raw = value === null || value === undefined ? '' : String(value).trim();
+  if (/^\d{14}$/.test(raw)) {
+    return `${raw.slice(6, 8)}/${raw.slice(4, 6)}/${raw.slice(0, 4)}, ${raw.slice(8, 10)}:${raw.slice(10, 12)}:${raw.slice(12, 14)}`;
+  }
+
+  const date = raw ? new Date(raw) : new Date();
+  const validDate = Number.isFinite(date.getTime()) ? date : new Date();
+  return validDate.toLocaleString('en-GB', {
+    timeZone: 'Africa/Nairobi',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
+  });
+}
+
+function buildAdminDepositMessage(userPhone, username, amount, transactionType, mpesaReceipt, {
+  accountCreatedAt,
+  paybillBalance,
+  transactionDate,
+} = {}) {
   const formattedAmount = Number(amount).toFixed(0);
-  const formattedRevenue = Number(newTotalRevenue).toFixed(0);
-  const timestamp = new Date().toLocaleString('en-KE', { timeZone: 'Africa/Nairobi' });
-  
-  console.log(`\n[ADMIN_SMS] ========== ADMIN DEPOSIT NOTIFICATION ==========`);
-  console.log(`[ADMIN_SMS] Admin Phone: ${adminPhone}`);
-  console.log(`[ADMIN_SMS] User Phone: ${userPhone}`);
-  console.log(`[ADMIN_SMS] Username: ${username}`);
-  console.log(`[ADMIN_SMS] Amount: KSH ${formattedAmount}`);
-  console.log(`[ADMIN_SMS] Transaction Type: ${transactionType}`);
-  console.log(`[ADMIN_SMS] M-Pesa Receipt: ${mpesaReceipt || 'N/A'}`);
-  console.log(`[ADMIN_SMS] Total Revenue Today: KSH ${formattedRevenue}`);
-  
+  const numericBalance = paybillBalance === null || paybillBalance === undefined || paybillBalance === ''
+    ? NaN
+    : Number(paybillBalance);
+  const formattedBalance = Number.isFinite(numericBalance) && numericBalance >= 0
+    ? numericBalance.toLocaleString('en-KE', { maximumFractionDigits: 2 })
+    : 'Unavailable';
+  const timestamp = formatTransactionTime(transactionDate);
+
   let typeLabel = 'DEPOSIT';
   if (transactionType === 'activation') typeLabel = 'WITHDRAWAL ACTIVATION';
   else if (transactionType === 'priority') typeLabel = 'PRIORITY FEE';
   else if (transactionType === 'admin-deposit') typeLabel = 'ADMIN DEPOSIT';
-  
-  // Use full M-Pesa receipt code (alphanumeric like UD4T08TBZH)
-  let codeDisplay = '';
-  if (mpesaReceipt) {
-    codeDisplay = String(mpesaReceipt).trim();
-  }
-  
-  const msg =
-    `New ${typeLabel}!\n` +
+
+  return (
+    `KSH: ${formattedAmount} ${typeLabel}!\n` +
     `User: ${username}\n` +
     `Phone: ${userPhone}\n` +
-    `Amount: KSH ${formattedAmount}\n` +
     `Time: ${timestamp}\n` +
-    `Code: ${codeDisplay || 'N/A'}\n` +
-    `Total Revenue: KSH ${formattedRevenue}`;
-  
+    `Code: ${mpesaReceipt ? String(mpesaReceipt).trim() : 'N/A'}\n` +
+    `Account Created: ${formatAccountCreatedAt(accountCreatedAt)}\n` +
+    `Paybill Balance: KSH ${formattedBalance}`
+  );
+}
+
+/**
+ * Sends the admin a deposit notification with the confirmed paybill balance.
+ * The legacy revenue argument is retained for existing callers but is no longer included.
+ */
+async function sendAdminDepositNotification(userPhone, username, amount, transactionType, _legacyRevenue, mpesaReceipt, details = {}) {
+  const adminPhone = process.env.ADMIN_SMS_PHONE || '0740176944';
+
+  console.log(`\n[ADMIN_SMS] ========== ADMIN DEPOSIT NOTIFICATION ==========`);
+  console.log(`[ADMIN_SMS] Admin Phone: ${adminPhone}`);
+  console.log(`[ADMIN_SMS] User Phone: ${userPhone}`);
+  console.log(`[ADMIN_SMS] Username: ${username}`);
+  console.log(`[ADMIN_SMS] Amount: KSH ${Number(amount).toFixed(0)}`);
+  console.log(`[ADMIN_SMS] Transaction Type: ${transactionType}`);
+  console.log(`[ADMIN_SMS] M-Pesa Receipt: ${mpesaReceipt || 'N/A'}`);
+
+  const msg = buildAdminDepositMessage(userPhone, username, amount, transactionType, mpesaReceipt, details);
   console.log(`[ADMIN_SMS] Message prepared (${msg.length} chars)`);
   console.log(`[ADMIN_SMS] FULL MESSAGE:\n${msg}`);
   console.log(`[ADMIN_SMS] Sending to: ${adminPhone}`);
@@ -469,6 +507,7 @@ module.exports = {
   sendUserBalanceUpdateSms,
   sendInactivityReminderSms,
   sendBanSms,
+  buildAdminDepositMessage,
   sendAdminDepositNotification,
   getSmsBalance,
 };

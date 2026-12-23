@@ -924,6 +924,7 @@ router.get('/daraja/status', async (req, res) => {
           resultDesc: callbackData.resultDesc,
           amount: callbackData.amount || null,
           phoneNumber: callbackData.phoneNumber || null,
+          transactionDate: callbackData.transactionDate || null,
         });
         if (!funding.success) {
           // Transaction not in DB yet (race) â€” treat as still pending, don't 500
@@ -960,6 +961,7 @@ router.get('/daraja/status', async (req, res) => {
         mpesaReceipt: queryResult.MpesaReceiptNumber || queryResult.mpesaReceipt || null,
         resultCode: queryResult.ResultCode ?? queryResult.resultCode,
         resultDesc: queryResult.ResultDesc || queryResult.resultDesc,
+        transactionDate: queryResult.TransactionDate || queryResult.transactionDate || null,
       });
       if (!funding.success) {
         // Transaction not in DB yet â€” treat as pending, keep polling
