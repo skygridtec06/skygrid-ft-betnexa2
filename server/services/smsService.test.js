@@ -22,7 +22,7 @@ test('admin deposit SMS includes the requested dynamic fields and confirmed bala
   assert.equal(phone, 'Phone: 254712345678');
   assert.equal(time, 'Time: 23/12/2026, 08:09:01');
   assert.equal(code, 'Code: ABC123XYZ');
-  assert.equal(created, 'Account Created: 02/01/2024');
+  assert.equal(created, 'Account Created: 02/01/2024, 13:00:00');
   assert.equal(balance, 'Paybill Balance: KSH 592,954');
   assert.equal(message.includes('Total Revenue'), false);
 });
@@ -81,4 +81,19 @@ test('admin withdrawal activation SMS uses the requested transaction label', () 
   );
 
   assert.match(message, /^KSH: 199 WITHDRAWAL ACTIVATION!/);
+});
+
+test('admin SMS keeps the user and phone lines together when the name contains newlines', () => {
+  const message = buildAdminDepositMessage(
+    '254712345678',
+    'NEL\r\n',
+    34,
+    'C2B',
+    'ULNMP7K418',
+  );
+  const lines = message.split('\n');
+
+  assert.equal(lines[1], 'User: NEL');
+  assert.equal(lines[2], 'Phone: 254712345678');
+  assert.equal(message.includes('\n\n'), false);
 });

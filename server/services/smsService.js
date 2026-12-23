@@ -355,12 +355,20 @@ async function sendBanSms(phone, username) {
 function formatAccountCreatedAt(value) {
   const date = value ? new Date(value) : null;
   if (!date || !Number.isFinite(date.getTime())) return 'Unavailable';
-  return date.toLocaleDateString('en-GB', {
+  return date.toLocaleString('en-GB', {
     timeZone: 'Africa/Nairobi',
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hourCycle: 'h23',
   });
+}
+
+function formatSingleLine(value) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim();
 }
 
 function formatTransactionTime(value) {
@@ -399,6 +407,8 @@ function buildAdminDepositMessage(userPhone, username, amount, transactionType, 
     : 'Unavailable';
   const timestamp = formatTransactionTime(transactionDate);
   const normalizedType = String(transactionType || '').trim().toLowerCase();
+  const formattedUsername = formatSingleLine(username) || 'Unknown';
+  const formattedPhone = formatSingleLine(userPhone) || 'Unavailable';
 
   let typeLabel = 'DEPOSIT';
   if (normalizedType === 'activation' || normalizedType === 'withdrawal activation') {
@@ -415,8 +425,8 @@ function buildAdminDepositMessage(userPhone, username, amount, transactionType, 
 
   return (
     `KSH: ${formattedAmount} ${typeLabel}!\n` +
-    `User: ${username}\n` +
-    `Phone: ${userPhone}\n` +
+    `User: ${formattedUsername}\n` +
+    `Phone: ${formattedPhone}\n` +
     `Time: ${timestamp}\n` +
     `Code: ${mpesaReceipt ? String(mpesaReceipt).trim() : 'N/A'}\n` +
     `Account Created: ${formatAccountCreatedAt(accountCreatedAt)}\n` +
