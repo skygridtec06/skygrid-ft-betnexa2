@@ -33,3 +33,52 @@ test('admin deposit SMS does not present missing balance or account date as conf
   assert.match(message, /Account Created: Unavailable/);
   assert.match(message, /Paybill Balance: KSH Unavailable/);
 });
+
+test('admin C2B SMS identifies the transaction type and account number', () => {
+  const message = buildAdminDepositMessage(
+    '254712345678',
+    'Example User',
+    500,
+    'C2B',
+    'ABC123XYZ',
+    {
+      accountNumber: 'BNX001234',
+      paybillBalance: 1200,
+      validC2B: true,
+    },
+  );
+
+  assert.match(message, /^KSH: 500 C2B!/);
+  assert.match(message, /Account Number: BNX001234/);
+  assert.ok(message.endsWith('Valid C2B'));
+});
+
+test('admin mismatch SMS identifies the mismatch and ends with Valid C2B', () => {
+  const message = buildAdminDepositMessage(
+    '254712345678',
+    'Unmatched C2B payer',
+    500,
+    'mismatch',
+    'ABC123XYZ',
+    {
+      accountNumber: 'WRONG-ACCOUNT',
+      validC2B: true,
+    },
+  );
+
+  assert.match(message, /^KSH: 500 MISMATCH!/);
+  assert.match(message, /Account Number: WRONG-ACCOUNT/);
+  assert.ok(message.endsWith('Valid C2B'));
+});
+
+test('admin withdrawal activation SMS uses the requested transaction label', () => {
+  const message = buildAdminDepositMessage(
+    '254712345678',
+    'Example User',
+    199,
+    'withdrawal activation',
+    'ABC123XYZ',
+  );
+
+  assert.match(message, /^KSH: 199 WITHDRAWAL ACTIVATION!/);
+});

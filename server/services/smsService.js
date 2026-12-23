@@ -387,6 +387,8 @@ function buildAdminDepositMessage(userPhone, username, amount, transactionType, 
   accountCreatedAt,
   paybillBalance,
   transactionDate,
+  accountNumber,
+  validC2B,
 } = {}) {
   const formattedAmount = Number(amount).toFixed(0);
   const numericBalance = paybillBalance === null || paybillBalance === undefined || paybillBalance === ''
@@ -396,11 +398,20 @@ function buildAdminDepositMessage(userPhone, username, amount, transactionType, 
     ? numericBalance.toLocaleString('en-KE', { maximumFractionDigits: 2 })
     : 'Unavailable';
   const timestamp = formatTransactionTime(transactionDate);
+  const normalizedType = String(transactionType || '').trim().toLowerCase();
 
   let typeLabel = 'DEPOSIT';
-  if (transactionType === 'activation') typeLabel = 'WITHDRAWAL ACTIVATION';
-  else if (transactionType === 'priority') typeLabel = 'PRIORITY FEE';
-  else if (transactionType === 'admin-deposit') typeLabel = 'ADMIN DEPOSIT';
+  if (normalizedType === 'activation' || normalizedType === 'withdrawal activation') {
+    typeLabel = 'WITHDRAWAL ACTIVATION';
+  } else if (normalizedType === 'c2b' || normalizedType === 'c2b paybill') {
+    typeLabel = 'C2B';
+  } else if (normalizedType === 'mismatch') {
+    typeLabel = 'MISMATCH';
+  } else if (normalizedType === 'priority') {
+    typeLabel = 'PRIORITY FEE';
+  } else if (normalizedType === 'admin-deposit') {
+    typeLabel = 'ADMIN DEPOSIT';
+  }
 
   return (
     `KSH: ${formattedAmount} ${typeLabel}!\n` +
@@ -409,7 +420,9 @@ function buildAdminDepositMessage(userPhone, username, amount, transactionType, 
     `Time: ${timestamp}\n` +
     `Code: ${mpesaReceipt ? String(mpesaReceipt).trim() : 'N/A'}\n` +
     `Account Created: ${formatAccountCreatedAt(accountCreatedAt)}\n` +
-    `Paybill Balance: KSH ${formattedBalance}`
+    `Paybill Balance: KSH ${formattedBalance}` +
+    (accountNumber ? `\nAccount Number: ${String(accountNumber).trim()}` : '') +
+    (validC2B ? '\nValid C2B' : '')
   );
 }
 

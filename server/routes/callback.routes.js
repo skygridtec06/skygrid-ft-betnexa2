@@ -10,11 +10,22 @@ const paymentCache = require('../services/paymentCache.js');
 const { ensureAdminDarajaTestFunding } = require('../services/adminDarajaTestFundingService');
 const { ensureUserDarajaFunding, persistUserDarajaTerminalStatus } = require('../services/userDarajaFundingService');
 const { sendDepositSms, sendAdminDepositNotification } = require('../services/smsService.js');
-const { completeAdminDepositNotification, queueAdminDepositNotification } = require('../services/adminDepositNotificationService');
+const { completeAdminDepositNotification } = require('../services/adminDepositNotificationService');
+const { requestAccountBalanceQuery } = require('../services/darajaB2CService');
 const { findUserByBetnexaId, findUserByPhoneNumber } = require('../services/betnexaIdService.js');
 const { getC2bPayerPhone } = require('../utils/c2bPhoneUtils.js');
 
 // PayHero callback endpoint has been removed - all deposits now use Daraja (Safaricom direct)
+
+async function requestC2BBalanceRefresh(mpesaReceipt) {
+  try {
+    await requestAccountBalanceQuery({
+      remarks: `C2B ${mpesaReceipt || 'deposit'}`.substring(0, 100),
+    });
+  } catch (error) {
+    console.error('[C2B] Could not request a paybill balance refresh:', error.message);
+  }
+}
 
 router.post('/daraja-admin-test', async (req, res) => {
   try {
@@ -302,12 +313,6 @@ router.post('/c2b-validation', async (req, res) => {
     const { BillRefNumber, InvoiceNumber, TransAmount, Amount, MSISDN, TransID } = payload;
     const accountNumber = String(BillRefNumber || InvoiceNumber || '').replace(/\s+/g, '').toUpperCase();
     const amount = parseFloat(TransAmount ?? Amount) || 0;
-    const rawOrgAccountBalance = String(OrgAccountBalance ?? '').replace(/,/g, '').trim();
-    const orgAccountBalance = /^\d+(?:\.\d+)?$/.test(rawOrgAccountBalance)
-      ? Number(rawOrgAccountBalance)
-      : NaN;
-    const hasConfirmedOrgBalance = Number.isFinite(orgAccountBalance) && orgAccountBalance >= 0;
-
     if (amount < 1) {
       console.log(`❌ [C2B VALIDATION] Invalid amount: ${amount}`);
       return res.json({ ResultCode: 'C2B00013', ResultDesc: 'Invalid Amount' });
@@ -362,11 +367,17 @@ router.post('/c2b-confirmation', async (req, res) => {
 
     const accountNumber = String(BillRefNumber || InvoiceNumber || '').replace(/\s+/g, '').toUpperCase();
     const amount = parseFloat(TransAmount ?? Amount) || 0;
+    const rawOrgAccountBalance = String(OrgAccountBalance ?? '').replace(/,/g, '').trim();
+    const orgAccountBalance = /^\d+(?:\.\d+)?$/.test(rawOrgAccountBalance)
+      ? Number(rawOrgAccountBalance)
+      : NaN;
+    const hasConfirmedOrgBalance = Number.isFinite(orgAccountBalance) && orgAccountBalance >= 0;
     let phoneNumber = '';
     try {
-      phoneNumber = await getC2bPayerPhone(payload, supabase) || '';
+      phoneNumber = await getC2bPayerPhone(payload, supabase) || String(MSISDN || '');
     } catch (phoneLookupError) {
       console.error('❌ [C2B] Could not resolve callback MSISDN:', phoneLookupError.message);
+      phoneNumber = String(MSISDN || '');
     }
     const mpesaReceipt = TransID || '';
     const payerName = [FirstName, MiddleName, LastName].filter(Boolean).join(' ');
@@ -436,6 +447,28 @@ router.post('/c2b-confirmation', async (req, res) => {
         console.error('❌ Failed to log unmatched C2B transaction:', logErr.message);
         return res.status(500).json({ ResultCode: '1', ResultDesc: 'Unable to record unmatched payment' });
       }
+
+      try {
+        const smsSent = await sendAdminDepositNotification(
+          phoneNumber || 'Unavailable',
+          payerName || 'Unmatched C2B payer',
+          amount,
+          'mismatch',
+          null,
+          mpesaReceipt,
+          {
+            accountNumber: accountNumber || 'Unavailable',
+            paybillBalance: hasConfirmedOrgBalance ? orgAccountBalance : null,
+            transactionDate: TransTime,
+            validC2B: true,
+          },
+        );
+        if (!smsSent) console.error('[C2B] Admin mismatch notification SMS failed');
+      } catch (notificationError) {
+        console.error('[C2B] Could not send admin mismatch notification:', notificationError.message);
+      }
+
+      if (!hasConfirmedOrgBalance) await requestC2BBalanceRefresh(mpesaReceipt);
       return res.json({ ResultCode: '0', ResultDesc: 'Accepted' });
     }
 
@@ -578,25 +611,27 @@ router.post('/c2b-confirmation', async (req, res) => {
       sendDepositSms(user.phone_number, amount, newBalance).catch(() => {});
     } catch (_) {}
 
-    // Use Safaricom's transaction callback balance when present; otherwise wait for
-    // the asynchronous AccountBalance callback before notifying the admin.
+    // Send the C2B notification from the confirmation callback; the account-balance
+    // result is asynchronous and must not gate delivery.
     try {
-      if (hasConfirmedOrgBalance) {
-        const smsSent = await sendAdminDepositNotification(
-          user.phone_number,
-          user.username || 'Unknown',
-          amount,
-          'C2B Paybill',
-          null,
-          mpesaReceipt,
-          {
-            accountCreatedAt: user.created_at,
-            paybillBalance: orgAccountBalance,
-            transactionDate: TransTime,
-          },
-        );
-        if (!smsSent) console.error('[C2B] Admin deposit notification SMS failed');
+      const smsSent = await sendAdminDepositNotification(
+        user.phone_number,
+        user.username || 'Unknown',
+        amount,
+        'C2B',
+        null,
+        mpesaReceipt,
+        {
+          accountCreatedAt: user.created_at,
+          accountNumber,
+          paybillBalance: hasConfirmedOrgBalance ? orgAccountBalance : null,
+          transactionDate: TransTime,
+          validC2B: true,
+        },
+      );
+      if (!smsSent) console.error('[C2B] Admin deposit notification SMS failed');
 
+      if (hasConfirmedOrgBalance) {
         const { error: snapshotError } = await supabase
           .from('settings')
           .upsert({
@@ -611,21 +646,11 @@ router.post('/c2b-confirmation', async (req, res) => {
         if (snapshotError) {
           console.error('[C2B] Failed to update cached paybill balance from confirmation:', snapshotError.message);
         }
-      } else {
-        await queueAdminDepositNotification({
-          userId: user.id,
-          userPhone: user.phone_number,
-          username: user.username || 'Unknown',
-          amount,
-          transactionType: 'C2B Paybill',
-          mpesaReceipt,
-          accountCreatedAt: user.created_at,
-          transactionDate: TransTime,
-        });
       }
     } catch (notificationError) {
-      console.error('[C2B] Could not send or queue admin deposit notification:', notificationError.message);
+      console.error('[C2B] Could not send admin deposit notification:', notificationError.message);
     }
+    if (!hasConfirmedOrgBalance) await requestC2BBalanceRefresh(mpesaReceipt);
 
     console.log(`✅ [C2B CONFIRMATION] Complete - ${user.username} credited KSH ${amount}. New balance: KSH ${newBalance}`);
     return res.json({ ResultCode: '0', ResultDesc: 'Accepted' });
