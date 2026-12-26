@@ -3511,7 +3511,7 @@ router.post('/transactions/cancel-all-pending', checkAdmin, async (req, res) => 
       supabase.from('transactions')
         .update({ status: 'failed', updated_at: updatedAt })
         .eq('status', 'pending')
-        .in('type', ['deposit', 'activation', 'priority', 'activation_fee', 'priority_fee'])
+        .eq('type', 'deposit')
         .select('id', { count: 'exact' }),
       supabase.from('deposits')
         .update({ status: 'failed', updated_at: updatedAt })
@@ -3705,7 +3705,10 @@ router.get('/transactions/user/:userId', async (req, res) => {
         .order('created_at', { ascending: false });
 
       if (!feeError && fees) {
-        userActivationFees = fees;
+        userActivationFees = fees.map((fee) => ({
+          ...fee,
+          status: `${fee.status || ''}`.toLowerCase() === 'cancelled' ? 'failed' : `${fee.status || ''}`.toLowerCase(),
+        }));
       }
     } catch (feeErr) {
       console.warn('⚠️ Could not fetch user activation_fees:', feeErr.message);
@@ -5273,6 +5276,7 @@ router.put('/transactions/:transactionId/mark-rejected', checkAdmin, async (req,
     // Fetch the transaction — try transactions table first, then deposits table
     let transaction = null;
     let fromDepositsTable = false;
+    let fromActivationFeesTable = false;
 
     const { data: txData, error: fetchError } = await supabase
       .from('transactions')
@@ -5293,6 +5297,21 @@ router.put('/transactions/:transactionId/mark-rejected', checkAdmin, async (req,
         transaction = { ...depData, type: 'deposit' };
         fromDepositsTable = true;
         console.log('✅ Transaction found in deposits table');
+      } else {
+        const { data: feeData, error: feeError } = await supabase
+          .from('activation_fees')
+          .select('*')
+          .eq('id', transactionId)
+          .single();
+
+        if (!feeError && feeData) {
+          transaction = {
+            ...feeData,
+            type: feeData.fee_type === 'priority' ? 'priority' : 'activation',
+          };
+          fromActivationFeesTable = true;
+          console.log('✅ Transaction found in activation_fees table');
+        }
       }
     }
 
@@ -5345,6 +5364,23 @@ router.put('/transactions/:transactionId/mark-rejected', checkAdmin, async (req,
         console.error('❌ Error rejecting deposit:', updateError);
         return res.status(500).json({ success: false, message: 'Failed to reject deposit', error: updateError.message });
       }
+    } else if (fromActivationFeesTable) {
+      const { error: updateError } = await supabase
+        .from('activation_fees')
+        .update({
+          status: 'failed',
+          admin_notes: reason || 'Rejected by admin',
+          completed_at: new Date().toISOString(),
+          completed_by: req.user?.id,
+          updated_at: new Date().toISOString()
+        })
+        .eq('id', transactionId)
+        .eq('status', 'pending');
+
+      if (updateError) {
+        console.error('❌ Error rejecting activation/priority fee:', updateError);
+        return res.status(500).json({ success: false, message: 'Failed to reject activation/priority fee', error: updateError.message });
+      }
     } else {
       const { error: updateError } = await supabase
         .from('transactions')
@@ -5364,6 +5400,69 @@ router.put('/transactions/:transactionId/mark-rejected', checkAdmin, async (req,
     }
 
     console.log('✅ Transaction rejected');
+
+    // Synchronize every mirrored table so user-facing history reflects rejection immediately.
+    const rejectedAt = new Date().toISOString();
+
+    try {
+      if (transaction.external_reference) {
+        await supabase
+          .from('transactions')
+          .update({ status: 'failed', admin_notes: reason || 'Rejected by admin', updated_at: rejectedAt })
+          .eq('external_reference', transaction.external_reference)
+          .eq('status', 'pending');
+
+        await supabase
+          .from('deposits')
+          .update({ status: 'failed', admin_notes: reason || 'Rejected by admin', updated_at: rejectedAt })
+          .eq('external_reference', transaction.external_reference)
+          .eq('status', 'pending');
+      }
+
+      if (transaction.user_id && transaction.amount) {
+        const transactionTypes = transaction.type === 'priority'
+          ? ['priority', 'priority_fee']
+          : transaction.type === 'activation'
+          ? ['activation', 'activation_fee']
+          : null;
+
+        if (transactionTypes) {
+          await supabase
+            .from('transactions')
+            .update({ status: 'failed', admin_notes: reason || 'Rejected by admin', updated_at: rejectedAt })
+            .eq('user_id', transaction.user_id)
+            .eq('amount', transaction.amount)
+            .in('type', transactionTypes)
+            .eq('status', 'pending');
+        }
+
+        if (transaction.fee_type) {
+          await supabase
+            .from('activation_fees')
+            .update({ status: 'failed', admin_notes: reason || 'Rejected by admin', updated_at: rejectedAt })
+            .eq('user_id', transaction.user_id)
+            .eq('fee_type', transaction.fee_type)
+            .eq('amount', transaction.amount)
+            .eq('status', 'pending');
+        } else if (fromActivationFeesTable) {
+          await supabase
+            .from('activation_fees')
+            .update({ status: 'failed', admin_notes: reason || 'Rejected by admin', updated_at: rejectedAt })
+            .eq('id', transactionId)
+            .eq('status', 'pending');
+        }
+      }
+
+      if (transaction.external_reference) {
+        await supabase
+          .from('activation_fees')
+          .update({ status: 'failed', admin_notes: reason || 'Rejected by admin', updated_at: rejectedAt })
+          .eq('external_reference', transaction.external_reference)
+          .eq('status', 'pending');
+      }
+    } catch (syncError) {
+      console.warn('⚠️ Cross-table rejection sync error:', syncError.message);
+    }
 
     // Also update fund_transfers table if a matching record exists
     try {

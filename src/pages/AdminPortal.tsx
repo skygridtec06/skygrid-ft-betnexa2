@@ -379,7 +379,7 @@ const AdminPortal = () => {
     serverTimeMs: Date.now(),
     monotonicTimeMs: performance.now(),
   });
-  const [scheduleSmsDialogBet, setScheduleSmsDialogBet] = useState<PlacedBet | null>(null);
+  const [scheduleSmsDialogBets, setScheduleSmsDialogBets] = useState<PlacedBet[]>([]);
   const [scheduleSmsDate, setScheduleSmsDate] = useState("");
   const [scheduleSmsTime, setScheduleSmsTime] = useState("");
   const [savingScheduledSms, setSavingScheduledSms] = useState(false);
@@ -605,11 +605,13 @@ const AdminPortal = () => {
         return {
           ...prev,
           transactions: prev.transactions.map((tx: any) =>
-            tx.id === transactionId ? { ...tx, status } : tx
+            tx.id === transactionId || tx.fee_record_id === transactionId ? { ...tx, status } : tx
           )
         };
       });
-      setAllTransactions((prev: any[]) => prev.map((tx: any) => tx.id === transactionId ? { ...tx, status } : tx));
+      setAllTransactions((prev: any[]) => prev.map((tx: any) =>
+        tx.id === transactionId || tx.fee_record_id === transactionId ? { ...tx, status } : tx
+      ));
     } catch (error) {
       console.error('Failed to update transaction status:', error);
       alert('Failed to update transaction status.');
@@ -2448,11 +2450,31 @@ const AdminPortal = () => {
     const eatDateTime = new Date(targetTimeMs + 3 * 60 * 60 * 1000);
     setScheduleSmsDate(eatDateTime.toISOString().slice(0, 10));
     setScheduleSmsTime(eatDateTime.toISOString().slice(11, 16));
-    setScheduleSmsDialogBet(bet);
+    setScheduleSmsDialogBets([bet]);
+  };
+
+  const openBulkScheduleBetSmsDialog = () => {
+    const eligibleBets = bets.filter((bet) =>
+      bet.status === "Open"
+      && markedBets.has(bet.id)
+      && !smsTriggeredBets[bet.id]
+      && !scheduledBetSms[bet.id]
+      && sendingBetSmsId !== bet.id
+    );
+    if (eligibleBets.length === 0) {
+      alert("No eligible open bets are selected for scheduling.");
+      return;
+    }
+
+    const targetTimeMs = betSmsNowMs + 5 * 60 * 1000;
+    const eatDateTime = new Date(targetTimeMs + 3 * 60 * 60 * 1000);
+    setScheduleSmsDate(eatDateTime.toISOString().slice(0, 10));
+    setScheduleSmsTime(eatDateTime.toISOString().slice(11, 16));
+    setScheduleSmsDialogBets(eligibleBets);
   };
 
   const submitScheduledBetSms = async () => {
-    if (!scheduleSmsDialogBet || savingScheduledSms) return;
+    if (scheduleSmsDialogBets.length === 0 || savingScheduledSms) return;
 
     let scheduledAt: string;
     try {
@@ -2471,21 +2493,42 @@ const AdminPortal = () => {
     try {
       const apiUrl = import.meta.env.VITE_API_URL || 'https://www.betnexabackend.co.ke';
       const adminPhone = localStorage.getItem("adminPhone") || localStorage.getItem("userPhone") || loggedInUser?.phone || "0712345678";
-      const response = await fetch(`${apiUrl}/api/admin/bets/${scheduleSmsDialogBet.id}/schedule-sms`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phone: adminPhone, scheduledAt }),
-      });
-      const data = await response.json();
-      if (!response.ok || !data.success || !data.scheduledSms) {
-        throw new Error(data.error || "Failed to schedule bet SMS.");
+      const nextSchedules: Record<string, ScheduledBetSms> = {};
+      const failures: string[] = [];
+
+      for (const bet of scheduleSmsDialogBets) {
+        try {
+          const response = await fetch(`${apiUrl}/api/admin/bets/${bet.id}/schedule-sms`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ phone: adminPhone, scheduledAt }),
+          });
+          const data = await response.json();
+          if (!response.ok || !data.success || !data.scheduledSms) {
+            failures.push(`#${bet.betId}: ${data.error || "Failed to schedule bet SMS."}`);
+            continue;
+          }
+          nextSchedules[bet.id] = data.scheduledSms;
+        } catch (error: any) {
+          failures.push(`#${bet.betId}: ${error?.message || "Unknown error"}`);
+        }
       }
 
-      setScheduledBetSms((prev) => ({
-        ...prev,
-        [scheduleSmsDialogBet.id]: data.scheduledSms,
-      }));
-      setScheduleSmsDialogBet(null);
+      if (Object.keys(nextSchedules).length > 0) {
+        setScheduledBetSms((prev) => ({ ...prev, ...nextSchedules }));
+      }
+      setScheduleSmsDialogBets([]);
+      setMarkedBets((prev) => {
+        const next = new Set(prev);
+        Object.keys(nextSchedules).forEach((betId) => next.delete(betId));
+        return next;
+      });
+
+      if (failures.length > 0) {
+        alert(`Scheduled ${Object.keys(nextSchedules).length} SMS(es). Failed:\n${failures.join("\n")}`);
+      } else {
+        alert(`Successfully scheduled ${Object.keys(nextSchedules).length} bet SMS(es).`);
+      }
     } catch (error: any) {
       alert(`Could not schedule SMS: ${error?.message || "Unknown error"}`);
     } finally {
@@ -6098,15 +6141,26 @@ const AdminPortal = () => {
                               <Clock className="h-4 w-4" /> Open Bets ({openBets.length})
                             </h4>
                             {markedBets.size > 0 && (
-                              <Button
-                                variant="destructive"
-                                size="sm"
-                                onClick={deleteMarkedBets}
-                                disabled={deletingMarkedBets}
-                                className="text-xs"
-                              >
-                                <Trash2 className="mr-1 h-3 w-3" /> Delete {markedBets.size} Marked
-                              </Button>
+                              <div className="flex items-center gap-2">
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  onClick={openBulkScheduleBetSmsDialog}
+                                  disabled={savingScheduledSms}
+                                  className="text-xs"
+                                >
+                                  <Clock className="mr-1 h-3 w-3" /> Schedule {openBets.filter((bet) => markedBets.has(bet.id)).length} Marked
+                                </Button>
+                                <Button
+                                  variant="destructive"
+                                  size="sm"
+                                  onClick={deleteMarkedBets}
+                                  disabled={deletingMarkedBets}
+                                  className="text-xs"
+                                >
+                                  <Trash2 className="mr-1 h-3 w-3" /> Delete {markedBets.size} Marked
+                                </Button>
+                              </div>
                             )}
                           </div>
                           
@@ -6578,7 +6632,7 @@ const AdminPortal = () => {
                                 size="sm"
                                 variant="destructive"
                                 disabled={isFailed || transactionActionInProgress === transaction.id}
-                                onClick={() => handleTransactionStatusChange(transaction.id, 'failed')}
+                                onClick={() => handleTransactionStatusChange(transaction.fee_record_id || transaction.id, 'failed')}
                               >
                                 Reject
                               </Button>
@@ -6602,16 +6656,23 @@ const AdminPortal = () => {
           </DialogContent>
         </Dialog>
         <Dialog
-          open={Boolean(scheduleSmsDialogBet)}
+          open={scheduleSmsDialogBets.length > 0}
           onOpenChange={(open) => {
-            if (!open && !savingScheduledSms) setScheduleSmsDialogBet(null);
+            if (!open && !savingScheduledSms) setScheduleSmsDialogBets([]);
           }}
         >
           <DialogContent className="sm:max-w-md">
             <DialogHeader>
-              <DialogTitle>Schedule Bet SMS</DialogTitle>
+              <DialogTitle>
+                {scheduleSmsDialogBets.length > 1
+                  ? `Schedule ${scheduleSmsDialogBets.length} Bet SMS Messages`
+                  : "Schedule Bet SMS"}
+              </DialogTitle>
               <DialogDescription>
-                Choose the execution time in East Africa Time (Africa/Nairobi, UTC+3). At execution, the existing win SMS and payout balance update will run.
+                Choose the execution time in East Africa Time (Africa/Nairobi, UTC+3).
+                {scheduleSmsDialogBets.length > 1
+                  ? ` The selected ${scheduleSmsDialogBets.length} bets will use this time.`
+                  : " At execution, the existing win SMS and payout balance update will run."}
               </DialogDescription>
             </DialogHeader>
             <div className="space-y-4">
@@ -6641,13 +6702,19 @@ const AdminPortal = () => {
                   type="button"
                   variant="ghost"
                   disabled={savingScheduledSms}
-                  onClick={() => setScheduleSmsDialogBet(null)}
+                  onClick={() => setScheduleSmsDialogBets([])}
                 >
                   Close
                 </Button>
                 <Button type="button" disabled={savingScheduledSms} onClick={() => void submitScheduledBetSms()}>
                   {savingScheduledSms ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Clock className="mr-2 h-4 w-4" />}
-                  {savingScheduledSms ? "Saving..." : scheduledBetSms[scheduleSmsDialogBet?.id || ""] ? "Update Schedule" : "Schedule SMS"}
+                  {savingScheduledSms
+                    ? "Saving..."
+                    : scheduleSmsDialogBets.length > 1
+                    ? `Schedule ${scheduleSmsDialogBets.length} SMS`
+                    : scheduledBetSms[scheduleSmsDialogBets[0]?.id || ""]
+                    ? "Update Schedule"
+                    : "Schedule SMS"}
                 </Button>
               </div>
             </div>

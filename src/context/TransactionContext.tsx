@@ -85,7 +85,10 @@ export function TransactionProvider({ children }: { children: ReactNode }) {
 
         // Store activation fees if returned
         if (data.activation_fees) {
-          setActivationFees(data.activation_fees);
+          setActivationFees(data.activation_fees.map((fee: ActivationFee) => ({
+            ...fee,
+            status: fee.status === 'cancelled' ? 'failed' : fee.status,
+          })));
           console.log(`✅ Fetched ${data.activation_fees.length} activation fees`);
         }
       }
