@@ -32,7 +32,7 @@ END $$;
 -- ==================== USERS TABLE ====================
 CREATE TABLE IF NOT EXISTS users (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-  username TEXT UNIQUE NOT NULL,
+  username TEXT NOT NULL,
   phone_number TEXT UNIQUE NOT NULL,
   password TEXT NOT NULL,
   email TEXT UNIQUE,

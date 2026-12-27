@@ -56,6 +56,30 @@ const findUserByPhone = async (phone) => {
   return { user, error: null };
 };
 
+const findUserByEmail = async (email) => {
+  const normalizedEmail = String(email || '').trim().toLowerCase();
+  if (!normalizedEmail) {
+    return { user: null, error: null };
+  }
+
+  const emailPattern = normalizedEmail.replace(/[\\%_]/g, '\\$&');
+  const result = await withRetry(async () => (
+    supabase
+      .from('users')
+      .select('*')
+      .ilike('email', emailPattern)
+      .limit(2)
+  ));
+
+  if (result.error) {
+    return { user: null, error: result.error };
+  }
+  return {
+    user: Array.isArray(result.data) && result.data.length > 0 ? result.data[0] : null,
+    error: null,
+  };
+};
+
 const toAuthUser = (user) => ({
   id: user.id,
   name: user.username,
@@ -256,6 +280,24 @@ router.post('/signup', async (req, res) => {
       return respondWithExistingAccount(res, existingUser, password);
     }
 
+    const { user: existingEmailUser, error: existingEmailError } = await findUserByEmail(email);
+    if (existingEmailError) {
+      return res.status(500).json({
+        success: false,
+        message: 'Failed to validate email address',
+        error: existingEmailError.message,
+      });
+    }
+    if (existingEmailUser) {
+      if (normalizeKenyanPhone(existingEmailUser.phone_number) === normalizedPhone) {
+        return respondWithExistingAccount(res, existingEmailUser, password);
+      }
+      return res.status(409).json({
+        success: false,
+        message: 'An account with this email address already exists. Log in or use a different email.',
+      });
+    }
+
     // Generate unique BETNEXA ID for this user
     let betnexaId;
     try {
@@ -291,19 +333,34 @@ router.post('/signup', async (req, res) => {
     if (createError || !newUser) {
       console.error('Signup insert error:', createError);
       if (createError?.code === '23505') {
-        const { user: duplicateUser, error: duplicateLookupError } = await findUserByPhone(normalizedPhone);
-        if (duplicateLookupError) {
+        const [
+          { user: duplicatePhoneUser, error: duplicatePhoneError },
+          { user: duplicateEmailUser, error: duplicateEmailError },
+        ] = await Promise.all([
+          findUserByPhone(normalizedPhone),
+          findUserByEmail(email),
+        ]);
+        if (duplicatePhoneError || duplicateEmailError) {
           return res.status(500).json({
             success: false,
             message: 'Account creation could not be confirmed. Please retry with the same details.',
           });
         }
-        if (duplicateUser) {
-          return respondWithExistingAccount(res, duplicateUser, password);
+        if (duplicatePhoneUser) {
+          return respondWithExistingAccount(res, duplicatePhoneUser, password);
+        }
+        if (duplicateEmailUser) {
+          if (normalizeKenyanPhone(duplicateEmailUser.phone_number) === normalizedPhone) {
+            return respondWithExistingAccount(res, duplicateEmailUser, password);
+          }
+          return res.status(409).json({
+            success: false,
+            message: 'An account with this email address already exists. Log in or use a different email.',
+          });
         }
         return res.status(409).json({
           success: false,
-          message: 'An account with this phone number or email already exists. Log in or use different details.',
+          message: 'Account creation encountered a system identifier conflict. Please retry with the same details.',
         });
       }
 

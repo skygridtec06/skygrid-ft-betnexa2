@@ -50,6 +50,11 @@ function createSupabaseMock({ users = [], onInsert } = {}) {
           this.filters.push((row) => values.includes(row[field]));
           return this;
         },
+        ilike(field, value) {
+          const normalizedValue = value.replace(/\\([\\%_])/g, '$1').toLowerCase();
+          this.filters.push((row) => String(row[field] || '').toLowerCase() === normalizedValue);
+          return this;
+        },
         limit(value) {
           this.limitValue = value;
           return this;
@@ -211,4 +216,55 @@ test('signup retry recovers an account created by a concurrent request', async (
   assert.equal(response.body.alreadyRegistered, true);
   assert.equal(response.body.user.id, racedUser.id);
   assert.equal(database.insertAttempts, 1);
+});
+
+test('signup permits a display name already used by another account', async (t) => {
+  const { supabase, database } = createSupabaseMock({
+    users: [{
+      id: 'existing-user-id',
+      username: 'joseph',
+      email: 'other@example.com',
+      phone_number: '0711111111',
+      password: '9999',
+    }],
+  });
+  const route = loadSignupHandler(supabase);
+  t.after(route.restore);
+
+  const response = await callSignup(route.handler, {
+    username: 'joseph',
+    email: 'test@example.com',
+    phone: '0712345678',
+    password: '1234',
+  });
+
+  assert.equal(response.statusCode, 201);
+  assert.equal(response.body.success, true);
+  assert.equal(response.body.user.username, 'joseph');
+  assert.equal(database.insertAttempts, 1);
+});
+
+test('signup identifies when the email belongs to a different phone account', async (t) => {
+  const { supabase, database } = createSupabaseMock({
+    users: [{
+      id: 'existing-user-id',
+      username: 'Other User',
+      email: 'test@example.com',
+      phone_number: '0711111111',
+      password: '9999',
+    }],
+  });
+  const route = loadSignupHandler(supabase);
+  t.after(route.restore);
+
+  const response = await callSignup(route.handler, {
+    username: 'Test User',
+    email: 'test@example.com',
+    phone: '0712345678',
+    password: '1234',
+  });
+
+  assert.equal(response.statusCode, 409);
+  assert.match(response.body.message, /email address already exists/i);
+  assert.equal(database.insertAttempts, 0);
 });
